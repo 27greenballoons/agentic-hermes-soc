@@ -1,0 +1,24 @@
+# Python environment and caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Test and run outputs stay local
+.testhome/
+runs/
+notebooks/__marimo__/
+*.html
+*.log
+
+# Secrets (Hermes login token lives in ~/.hermes/auth.json, never in the repo)
+auth.json
+.env
+.env.*
+
+# Notes, plans and write-ups stay local; only code is on GitHub.
+# Agent prompts (soul/*.md) are runtime inputs, so they are tracked.
+*.md
+!soul/*.md
+soul/v1_installed_backup/
+.claude/

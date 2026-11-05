@@ -1,0 +1,234 @@
+{
+ "_note": "Mixed datasets (AIT-ADS and StealthCup). test_windows = 12 AIT-ADS + 13 StealthCup, spread over each dataset's size range by rank, chosen before any results. test_all = all 50 for a later full run. Repeat windows: 3 AIT-ADS + 2 StealthCup.",
+ "hermes_version_pin": null,
+ "models": {
+  "lead": "anthropic/claude-sonnet-5.5",
+  "analyst": "google/gemini-3.1-flash-lite",
+  "correlator": "x-ai/grok-4.3"
+ },
+ "dev_windows": [
+  "dev-001",
+  "dev-002",
+  "dev-003",
+  "dev-004",
+  "dev-005",
+  "dev-006",
+  "dev-007",
+  "dev-008",
+  "dev-009",
+  "dev-010"
+ ],
+ "test_windows": [
+  "test-001",
+  "test-003",
+  "test-006",
+  "test-007",
+  "test-010",
+  "test-011",
+  "test-014",
+  "test-015",
+  "test-018",
+  "test-022",
+  "test-023",
+  "test-025",
+  "test-027",
+  "test-028",
+  "test-031",
+  "test-032",
+  "test-033",
+  "test-035",
+  "test-036",
+  "test-040",
+  "test-041",
+  "test-043",
+  "test-044",
+  "test-047",
+  "test-048"
+ ],
+ "repeat_windows": [
+  "test-003",
+  "test-014",
+  "test-024",
+  "test-033",
+  "test-036"
+ ],
+ "repeats": 3,
+ "review_rounds": 2,
+ "baselines": {
+  "time": {
+   "param_s": 14400,
+   "tuned_on": "dev (mixed, 10 windows), 2026-10-27",
+   "kind": "time"
+  },
+  "entity": {
+   "param_s": 3600,
+   "tuned_on": "dev (mixed, 10 windows), 2026-10-27",
+   "kind": "entity",
+   "entities": [
+    "src_ip",
+    "dst_ip",
+    "user"
+   ]
+  },
+  "ace_1a": {
+   "kind": "gap",
+   "param_s": 1800,
+   "entities": [],
+   "source": "ACE whitepaper s5 / configs/conditions.yaml: 1a = 1800 s on both datasets, tuned on the same 10 dev windows; my implementation"
+  },
+  "ace_1b": {
+   "kind": "entity",
+   "param_by_dataset": {
+    "ait-ads": 3600,
+    "stealthcup": 900
+   },
+   "entities": [
+    "host",
+    "src_ip",
+    "dst_ip",
+    "user"
+   ],
+   "source": "ACE whitepaper s5: 1b = 3600 s AIT-ADS, 900 s StealthCup, fields host/src_ip/dst_ip/user, tuned on the same dev windows; my implementation; only null/empty values are skipped (ACE stop-lists nothing)",
+   "ignore": "null_only"
+  }
+ },
+ "conditions": {
+  "H1_main": {
+   "mode": "kanban",
+   "windows": "test_windows",
+   "rounds": 2,
+   "purpose": "H1/H2: Hermes team on a kanban board, mixed models (Lead/Analyst/Correlator)"
+  },
+  "H3_noreview": {
+   "mode": "kanban",
+   "windows": "repeat_windows",
+   "rounds": 0,
+   "purpose": "H3 check on the 5 variance windows only: ACE already measured the review step (Reviewer +0.15 to +0.17 F1, FCR 0.51 -> 0.13 on dev), so this is a small replication, not a powered test"
+  },
+  "D_samemodel": {
+   "mode": "kanban",
+   "windows": "test_windows",
+   "rounds": 2,
+   "models_override": {
+    "lead": "x-ai/grok-4.3",
+    "analyst": "x-ai/grok-4.3",
+    "correlator": "x-ai/grok-4.3"
+   },
+   "purpose": "H4: same model in every role vs the mixed-model team (per-card model override, no profile edits)"
+  },
+  "variance": {
+   "mode": "kanban",
+   "windows": "repeat_windows",
+   "repeats": 3,
+   "rounds": 2,
+   "purpose": "H2 run-to-run variance"
+  },
+  "fallback_fixed": {
+   "mode": "fixed",
+   "windows": "test_windows",
+   "purpose": "control: same roles, order fixed in code (no board)"
+  },
+  "no_lead": {
+   "mode": "nolead",
+   "windows": "test_windows",
+   "purpose": "optional: value of the Lead at all"
+  },
+  "pilot_dev": {
+   "mode": "kanban",
+   "windows": "dev_windows",
+   "rounds": 2,
+   "purpose": "stage 1: pilot on the 10 dev windows (both datasets); tune prompts here, never on test"
+  }
+ },
+ "test_all": [
+  "test-001",
+  "test-002",
+  "test-003",
+  "test-004",
+  "test-005",
+  "test-006",
+  "test-007",
+  "test-008",
+  "test-009",
+  "test-010",
+  "test-011",
+  "test-012",
+  "test-013",
+  "test-014",
+  "test-015",
+  "test-016",
+  "test-017",
+  "test-018",
+  "test-019",
+  "test-020",
+  "test-021",
+  "test-022",
+  "test-023",
+  "test-024",
+  "test-025",
+  "test-026",
+  "test-027",
+  "test-028",
+  "test-029",
+  "test-030",
+  "test-031",
+  "test-032",
+  "test-033",
+  "test-034",
+  "test-035",
+  "test-036",
+  "test-037",
+  "test-038",
+  "test-039",
+  "test-040",
+  "test-041",
+  "test-042",
+  "test-043",
+  "test-044",
+  "test-045",
+  "test-046",
+  "test-047",
+  "test-048",
+  "test-049",
+  "test-050"
+ ],
+ "cluster_gap_s": 30,
+ "overlap_file": {
+  "path": "configs/test_dev_overlap.csv",
+  "source": "copied 2026-11-03 from /data/asoc/results/test_dev_overlap.csv (ACE TC-E10): how many of a test window's campaigns also appear in a dev window. Used to split H5 (and any comparison) into none/some/all strata."
+ },
+ "h1_rule": "Per dataset, never pooled for the decision: paired bootstrap over the dataset's test windows (10,000 resamples, seed 20261027) of F1(team, mean over its repeats) minus F1(rule). H1 holds on a dataset if the 95% CI is above 0 against all four rules (time, entity, ace_1a, ace_1b). Pooled numbers are reported as secondary.",
+ "h5_windows": [
+  "test-001",
+  "test-003",
+  "test-006",
+  "test-007",
+  "test-010",
+  "test-011",
+  "test-014",
+  "test-015",
+  "test-018",
+  "test-022",
+  "test-023",
+  "test-025",
+  "test-027",
+  "test-028",
+  "test-031",
+  "test-032",
+  "test-033",
+  "test-035",
+  "test-036",
+  "test-040",
+  "test-041",
+  "test-043",
+  "test-044",
+  "test-047",
+  "test-048",
+  "test-002",
+  "test-009",
+  "test-026",
+  "test-034",
+  "test-037"
+ ],
+ "_note_h5_windows": "H5 (learning arm): the 25 test windows plus the 5 other test windows that share no campaign with dev, so the learned profile can be judged on 6 windows it cannot have memorised. Report by overlap stratum (compare.py --by-overlap)."
+}

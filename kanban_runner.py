@@ -1,0 +1,269 @@
+"""Run the Hermes SOC team on a Hermes kanban board (the plan's main design).
+
+Per window, code first builds micro-clusters and the files the agents read (clusters.py); then three cards in a
+chain: analyst (labels rule signatures and address roles) -> correlator (groups clusters) -> lead (reviews; may add
+up to `rounds` revision cards). Between the analyst and correlator cards the runner joins the labels onto the
+cluster table in code (maybe_annotate, run before every dispatch). Each card is pinned to a model with the per-card override, files move through the
+card workspace (`dir:` = runs/<id>/work/<window>), and the board is the delegation log.
+
+    python kanban_runner.py plan   H1_main --repeat 1 --windows test-010   # creates cards, calls no model
+    python kanban_runner.py collect H1_main --repeat 1                     # board + files -> predictions
+    (executing is done by batch.py with --execute, which dispatches the cards)
+
+Creating cards is free: nothing runs until a dispatcher spawns a worker, and this module never starts
+the gateway. `dispatch` below is only reached from batch.py --execute.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import clusters
+from common import HERE, apply_models, make_fresh_home, read_window, write_json, write_prediction
+from hscore import usage_from_obj
+from team import clean_groups
+
+FINAL = "final.json"
+TERMINAL = {"done", "archived"}
+STOPPED = {"blocked", "triage"}
+
+
+def slug(run_name: str) -> str:
+    return "hsoc-" + re.sub(r"[^a-z0-9]+", "-", run_name.lower()).strip("-")
+
+
+class Board:
+    """Thin wrapper over `hermes kanban` for one board under one Hermes home."""
+
+    def __init__(self, home: Path, run_name: str):
+        self.slug = slug(run_name)
+        self.env = dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_BOARD=self.slug)
+
+    def cli(self, *args, check=True) -> str:
+        r = subprocess.run(["hermes", "kanban", *args], capture_output=True, text=True, env=self.env)
+        if check and r.returncode != 0:
+            raise RuntimeError(f"hermes kanban {' '.join(args[:2])}: {(r.stderr or r.stdout)[-400:]}")
+        return r.stdout
+
+    def init(self) -> None:
+        env = dict(self.env)
+        env.pop("HERMES_KANBAN_BOARD", None)
+        subprocess.run(["hermes", "kanban", "init"], capture_output=True, text=True, env=env)
+        r = subprocess.run(["hermes", "kanban", "boards", "create", self.slug],
+                           capture_output=True, text=True, env=env)
+        if r.returncode != 0 and "exist" not in (r.stderr + r.stdout).lower():
+            raise RuntimeError(f"boards create {self.slug}: {(r.stderr or r.stdout)[-300:]}")
+
+    def create(self, title, body, assignee, model, key, parents=(), workspace=None) -> str:
+        a = ["create", title, "--body", body, "--assignee", assignee, "--idempotency-key", key, "--json",
+             "--max-retries", "2"]
+        if model:
+            a += ["--model", model, "--provider", "nous"]
+        for p in parents:
+            a += ["--parent", p]
+        if workspace:
+            a += ["--workspace", f"dir:{workspace}"]
+        out = json.loads(self.cli(*a))
+        return out.get("id") or out.get("task_id")
+
+    def tasks(self) -> list[dict]:
+        out = json.loads(self.cli("list", "--json"))
+        return out if isinstance(out, list) else out.get("tasks", [])
+
+    def show(self, tid: str) -> dict:
+        return json.loads(self.cli("show", tid, "--json"))
+
+    def runs(self, tid: str):
+        return json.loads(self.cli("runs", tid, "--json"))
+
+
+def models_for(cfg: dict, cond: dict) -> dict:
+    return {**cfg["models"], **cond.get("models_override", {})}
+
+
+def card_bodies(window_id: str, work: Path, rounds: int) -> dict:
+    files = (f"the annotated cluster table {work}/annotated_table.txt (one line per cluster; never split a cluster), "
+             f"cluster membership in {work}/clusters.json")
+    return {
+        "analyst": (f"Window {window_id}. Read the distinct alert rules in {work}/signatures.json and the hosts and IPs in "
+                    f"{work}/addresses.json. Label them as your role prompt describes. Write the result to "
+                    f"{work}/annotations.json as {{\"signatures\":[...],\"addresses\":[...]}} with every sig and every "
+                    f"address exactly once. Then call kanban_complete with a one-line summary."),
+        "correlator": (f"Window {window_id}. Read {files}. Group clusters into candidate campaigns. Write "
+                       f"{work}/groups0.json as {{\"groups\":[{{\"group_id\",\"clusters\",\"rationale\"}}]}}; every "
+                       f"rationale cites real event_ids. Then call kanban_complete."),
+        "lead": (f"Window {window_id}. Review the Correlator's groups in {work}/groups0.json against {files}. Write the "
+                 f"final answer to {work}/{FINAL} as {{\"groups\":[{{\"group_id\",\"clusters\",\"confidence\","
+                 f"\"rationale\"}}],\"review_rounds\":N}}; every rationale cites real event_ids. "
+                 + (f"You may request up to {rounds} revision round(s): create a correlator card with specific "
+                    f"feedback (it writes groups<k>.json, k = round number) and a new lead card that depends on it and "
+                    f"reviews that file, then complete this card without writing {FINAL}. The final answer must come "
+                    f"from a lead card that has read the latest groups file. "
+                    if rounds else "Do not request revisions; score confidence on what you were given. ")
+                 + "Then call kanban_complete."),
+    }
+
+
+def plan_window(board: Board, window_id: str, run_dir: Path, cond: dict, cfg: dict, run_name: str) -> dict:
+    alerts = read_window(window_id)
+    work = (run_dir / "work" / window_id).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "window.jsonl").write_text("".join(json.dumps(a) + "\n" for a in alerts))
+    clusters.prepare(work, alerts, cfg.get("cluster_gap_s", clusters.GAP_S))
+    m, bodies = models_for(cfg, cond), card_bodies(window_id, work, cond.get("rounds", 2))
+    ids, prev = {}, []
+    for stage in ("analyst", "correlator", "lead"):
+        tid = board.create(f"{window_id}: {stage}", bodies[stage], stage, m[stage],
+                           f"{run_name}:{window_id}:{stage}", parents=prev, workspace=work)
+        ids[stage] = tid
+        prev = [tid]
+    return ids
+
+
+def window_tasks(board: Board, window_id: str) -> list[dict]:
+    return [t for t in board.tasks() if str(t.get("title", "")).startswith(f"{window_id}:")]
+
+
+def maybe_annotate(board: Board, window_id: str, work: Path) -> bool:
+    """Once the Analyst card is finished, join its labels onto the cluster table (code, not a model). Runs before
+    every dispatch, so the Correlator card cannot start before annotated_table.txt exists."""
+    if (work / "annotated_table.txt").exists():
+        return False
+    done = [t for t in window_tasks(board, window_id)
+            if t.get("assignee") == "analyst" and t.get("status") in TERMINAL]
+    if not done:
+        return False
+    clusters.annotate(work)
+    return True
+
+
+def wait_window(board: Board, window_id: str, run_dir: Path, poll=15, timeout=1800) -> str:
+    """Dispatch ready cards and poll until the window's final.json exists, a card blocks, or time runs out."""
+    work = run_dir / "work" / window_id
+    final = work / FINAL
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        maybe_annotate(board, window_id, work)
+        board.cli("dispatch", "--max", "3", check=False)
+        ts = window_tasks(board, window_id)
+        if final.exists() and all(t.get("status") in TERMINAL for t in ts):
+            return "done"
+        if any(t.get("status") in STOPPED for t in ts):
+            return "blocked"
+        time.sleep(poll)
+    return "timeout"
+
+
+def snapshot(board: Board, window_id: str, run_dir: Path) -> dict:
+    """Save the board's record of the window (the delegation log) and return summary counts and cost."""
+    out = run_dir / "board" / window_id
+    ts = window_tasks(board, window_id)
+    log, cost, seen_cost = [], 0.0, False
+    for t in ts:
+        tid = t.get("id")
+        runs = board.runs(tid)
+        write_json(out / f"{tid}.json", {"task": board.show(tid), "runs": runs})
+        u = usage_from_obj(runs)
+        if u.get("cost_usd") is not None:
+            cost += u["cost_usd"]
+            seen_cost = True
+        log.append({"id": tid, "title": t.get("title"), "assignee": t.get("assignee"), "status": t.get("status"),
+                    "attempts": len(runs) if isinstance(runs, list) else None})
+    write_json(out / "log.json", log)
+    n_corr = sum(1 for e in log if e["assignee"] == "correlator")
+    n_lead = sum(1 for e in log if e["assignee"] == "lead")
+    return {"log": log, "revisions": max(0, n_corr - 1), "lead_cards": n_lead,
+            "cost_usd": cost if seen_cost else None}
+
+
+def final_review(work: Path, final_groups: list[dict], n_corr: int, n_lead: int, cl: list[dict]) -> dict:
+    """Did a Lead read the last Correlator answer, and how much did the Lead change it? (ACE lost a dev window to a
+    last revision no review saw; here every Correlator card should be followed by a Lead card.)"""
+    files = sorted(work.glob("groups*.json"), key=lambda p: int(re.sub(r"\D", "", p.stem) or 0))
+    last = json.loads(files[-1].read_text()).get("groups", []) if files else []
+    return {"last_correlator_file": files[-1].name if files else None,
+            "last_revision_reviewed": n_lead >= n_corr and n_corr > 0,
+            "clusters_moved_by_lead": clusters.moved_clusters(clusters.expand(last, cl)[0], final_groups)
+            if files else None}
+
+
+def collect_window(board: Board, window_id: str, run_dir: Path, cond: dict) -> dict:
+    work = run_dir / "work" / window_id
+    final = work / FINAL
+    if not final.exists():
+        raise FileNotFoundError(f"{window_id}: no {FINAL}; the Lead card did not finish")
+    ans = json.loads(final.read_text())
+    valid = {a["event_id"] for a in read_window(window_id)}
+    cl = json.loads((work / "clusters.json").read_text())
+    expanded, crep = clusters.expand(ans.get("groups", []), cl)
+    groups, repairs = clean_groups(expanded, valid)
+    repairs.update(crep)
+    ann_rep = work / "annotation_repairs.json"
+    if ann_rep.exists():
+        repairs.update(json.loads(ann_rep.read_text()))
+    snap = snapshot(board, window_id, run_dir)
+    n_corr = sum(1 for e in snap["log"] if e["assignee"] == "correlator")
+    answer = {"groups": groups, "review_rounds": snap["revisions"], "claimed_rounds": ans.get("review_rounds"),
+              "final_review": final_review(work, expanded, n_corr, snap["lead_cards"], cl),
+              "delegations": snap["log"], "repairs": repairs, "mode": "kanban"}
+    write_json(work / "answer.json", answer)
+    if snap["cost_usd"] is not None:  # shaped like a usage file so hscore and batch.py read it unchanged
+        write_json(run_dir / "usage" / f"{window_id}.board.json", {"cost_usd": snap["cost_usd"]})
+    write_prediction(run_dir / "predictions" / f"{window_id}.json", window_id, "hermes-kanban", groups, valid)
+    return answer
+
+
+def run_window(window_id: str, run_dir: Path, cond: dict, cfg: dict, home: Path, run_name: str) -> dict:
+    """plan -> dispatch -> collect for one window. Spends credit; only called from batch.py --execute."""
+    board = Board(home, run_name)
+    board.init()
+    plan_window(board, window_id, run_dir, cond, cfg, run_name)
+    status = wait_window(board, window_id, run_dir)
+    if status != "done":
+        snapshot(board, window_id, run_dir)
+        raise RuntimeError(f"{window_id}: board ended '{status}' (see {run_dir}/board/{window_id})")
+    return collect_window(board, window_id, run_dir, cond)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("action", choices=("plan", "collect"))
+    ap.add_argument("condition")
+    ap.add_argument("--config", type=Path, default=HERE / "configs" / "experiments.json")
+    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--windows")
+    ap.add_argument("--home", type=Path, help="Hermes home to use (default: the run's own fresh home)")
+    a = ap.parse_args(argv)
+    cfg = json.loads(a.config.read_text())
+    cond = cfg["conditions"][a.condition]
+    wins = a.windows.split(",") if a.windows else cfg[cond["windows"]]
+    run_name = f"{a.condition}-r{a.repeat}"
+    run_dir = HERE / "runs" / run_name
+    home = a.home or (run_dir / "home")
+    if not home.exists():
+        make_fresh_home(home)
+        apply_models(home, models_for(cfg, cond))
+    board = Board(home, run_name)
+    if a.action == "plan":
+        board.init()
+        for w in wins:
+            print(w, plan_window(board, w, run_dir, cond, cfg, run_name))
+        print(f"board {board.slug}: cards created, nothing dispatched, no model called.")
+    else:
+        for w in wins:
+            try:
+                ans = collect_window(board, w, run_dir, cond)
+                print(f"{w}: {len(ans['groups'])} groups, revisions={ans['review_rounds']}")
+            except FileNotFoundError as e:
+                print(e)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
