@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Callable
 
 HERE = Path(__file__).parent
-DATA_DIR = Path("/data/asoc/data")
+# ACE's data root, or an external-dataset root (/data/ext_datasets/<name>) via HERMES_DATA_DIR.
+DATA_DIR = Path(os.environ.get("HERMES_DATA_DIR", "/data/asoc/data"))
 HERMES_PROFILES = ("lead", "analyst", "correlator")
 ALERT_FIELDS = ("event_id", "ts", "detector", "rule_id", "rule_desc", "level", "host", "src_ip",
                 "dst_ip", "user", "process", "message", "count")
@@ -20,11 +21,17 @@ ALERT_FIELDS = ("event_id", "ts", "detector", "rule_id", "rule_desc", "level", "
 Caller = Callable[[str, str, "Path | None"], str]
 
 
-def dataset_of(window_id: str) -> str:
-    """AIT-ADS windows are wazuh+aminer only; StealthCup windows carry suricata/ot-nids/etc.
-    Derived from the window files, not from the ground truth."""
+def dataset_of(window_id: str, data_dir: Path = DATA_DIR) -> str:
+    """The manifest's `dataset` field when present (external datasets). Otherwise derived from the
+    window files, not the ground truth: AIT-ADS windows are wazuh+aminer only; StealthCup windows
+    carry suricata/ot-nids/etc."""
+    man = data_dir / "windows" / "manifest.json"
+    if man.exists():
+        ds = json.loads(man.read_text()).get("dataset")
+        if ds:
+            return ds
     split = window_id.split("-")[0]
-    detectors = {a["detector"] for a in read_window(window_id, split)}
+    detectors = {a["detector"] for a in read_window(window_id, split, data_dir)}
     return "ait-ads" if detectors <= {"wazuh", "aminer"} else "stealthcup"
 
 

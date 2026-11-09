@@ -85,5 +85,18 @@ class More(unittest.TestCase):
             b.write_text(json.dumps({"detector": "wazuh"}) + "\n" + json.dumps({"detector": "suricata"}) + "\n")
             self.assertEqual((dataset_of(a), dataset_of(b)), ("ait-ads", "stealthcup"))
 
+    def test_dataset_of_manifest(self):
+        """External roots name their dataset in windows/manifest.json; that wins over detectors."""
+        import tempfile, json
+        from pathlib import Path
+        from hscore import dataset_of
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "windows" / "test").mkdir(parents=True)
+            w = Path(t) / "windows" / "test" / "test-001.jsonl"
+            w.write_text(json.dumps({"detector": "suricata"}) + "\n")
+            self.assertEqual(dataset_of(w), "stealthcup")
+            (Path(t) / "windows" / "manifest.json").write_text(json.dumps({"dataset": "cptc2018", "windows": {}}))
+            self.assertEqual(dataset_of(w), "cptc2018")
+
 
 unittest.main()

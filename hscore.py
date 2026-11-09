@@ -30,13 +30,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import re
 import sys
 from collections import Counter
 from pathlib import Path
 
-DATA_DIR = Path("/data/asoc/data")
+DATA_DIR = Path(os.environ.get("HERMES_DATA_DIR", "/data/asoc/data"))  # an external-dataset root also works
 BACKGROUND = "background"
 CORRECT_PURITY = 0.8
 N_BINS = 5
@@ -182,8 +183,14 @@ def usage_from_obj(d) -> dict:
 
 
 def dataset_of(path: Path) -> str:
-    """AIT-ADS windows hold only wazuh and aminer alerts; StealthCup windows add network/OT/endpoint detectors.
-    Read from the window file, not from the ground truth."""
+    """The `dataset` field of the window manifest when it has one (the external datasets in
+    /data/ext_datasets/<name>). Otherwise from the window file, not the ground truth: AIT-ADS windows
+    hold only wazuh and aminer alerts; StealthCup windows add network/OT/endpoint detectors."""
+    man = path.parent.parent / "manifest.json"
+    if man.exists():
+        ds = json.loads(man.read_text()).get("dataset")
+        if ds:
+            return ds
     dets = {json.loads(l)["detector"] for l in path.read_text().splitlines() if l.strip()}
     return "ait-ads" if dets <= {"wazuh", "aminer"} else "stealthcup"
 
