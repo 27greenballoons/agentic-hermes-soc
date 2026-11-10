@@ -11,7 +11,8 @@
 #   bash funded_queue.sh analyze               # free: score and compare everything that has run
 #
 # Main: 0 v3 dev check | 1 learning train + freeze | 2 H1 x3 | 3 H5 test | 4 held-out H1 x3 | 5 held-out H5
-#       6 ablations | 7 learning passes r2-r3 | 8 controls
+#       6 ablations (6a, 6b) | 7 learning passes (7a = r2, 7b = r3) | 8 controls
+# Caps scale with CAP_SCALE (set by autopilot.py from the measured $/window); B4, B6, B9 split into B4a/b, B6a-e, B9a/b
 # Backups (priority order, first fit): B1 GUIDE tenants | B2 broad training | B3 CPTC 2019 regionals
 #       B4 ablation repeats | B5 mechanism variants | B6 leave-one-dataset-out | B7 cheap team | B8 two-pass
 #       learning | B9 H1 r4-r5 held-out
@@ -34,71 +35,77 @@ go() {  # print, or run and log
     "$@" || { rc=$?; echo "stopped (exit $rc): $*" | tee -a "$LOG"; exit $rc; }
   fi
 }
-afford() {  # $1 = the stage's high estimate in USD
+capx() { awk -v c="$1" -v k="${CAP_SCALE:-1}" 'BEGIN { printf "%.2f", c * k }'; }  # caps scale with the measured rate
+afford() {  # $1 = the stage's high estimate in USD (autopilot.py does its own check and sets SKIP_AFFORD=1)
   echo "# stage high estimate \$$1: checked against the portal balance before starting"
-  if [ $RUN = 1 ]; then
+  if [ $RUN = 1 ] && [ -z "${SKIP_AFFORD:-}" ]; then
     python3 spend.py --portal --next "$1" $FLOOR || { echo "not enough balance for stage $STAGE; skip it" | tee -a "$LOG"; exit 3; }
   fi
 }
 cap() { [ "$1" = cptc2019r ] && echo 16 || echo 8; }   # 24-window root vs 10-12-window roots
 learn() {  # $1 = learning condition, $2 = repeat, $3 = also test on test_all (yes|no), $4.. = external roots
   local c=$1 r=$2 main=$3; shift 3
-  go python3 learning.py train --condition "$c" --repeat "$r" --execute --cap-usd 16
+  go python3 learning.py train --condition "$c" --repeat "$r" --execute --cap-usd "$(capx 16)"
   go python3 learning.py freeze --condition "$c" --repeat "$r"
-  [ "$main" = yes ] && go python3 batch.py "$c" --repeat "$r" --execute --cap-usd 30
-  for d in "$@"; do go python3 batch.py "$c" --data-root "$d" --repeat "$r" --execute --cap-usd "$(cap "$d")"; done
+  [ "$main" = yes ] && go python3 batch.py "$c" --repeat "$r" --execute --cap-usd "$(capx 30)"
+  for d in "$@"; do go python3 batch.py "$c" --data-root "$d" --repeat "$r" --execute --cap-usd "$(capx "$(cap "$d")")"; done
   go python3 learning.py check --condition "$c" --repeat "$r"
 }
 
 case $STAGE in
-  0) go python3 batch.py pilot_dev --repeat 3 --execute --cap-usd 6
+  0) go python3 batch.py pilot_dev --repeat 3 --execute --cap-usd "$(capx 6)"
      echo "then: check revision rounds, raw-alert reads and background lists in runs/pilot_dev-r3, and pick the band:"
      echo "      python3 funding_plan.py --rate <measured \$/window>" ;;
-  1) go python3 learning.py train --repeat 1 --execute --cap-usd 10
+  1) go python3 learning.py train --repeat 1 --execute --cap-usd "$(capx 10)"
      go python3 learning.py freeze --repeat 1 ;;
-  2) for r in 1 2 3; do go python3 batch.py H1_main --repeat $r --execute --cap-usd 30; done ;;
-  3) go python3 batch.py learning --repeat 1 --execute --cap-usd 30
+  2) for r in 1 2 3; do go python3 batch.py H1_main --repeat $r --execute --cap-usd "$(capx 30)"; done ;;
+  3) go python3 batch.py learning --repeat 1 --execute --cap-usd "$(capx 30)"
      go python3 learning.py check --repeat 1 ;;
   4) for d in "${CORE[@]}"; do for r in 1 2 3; do
-       go python3 batch.py H1_main --data-root "$d" --repeat $r --execute --cap-usd 8; done; done ;;
-  5) for d in "${CORE[@]}"; do go python3 batch.py learning --data-root "$d" --repeat 1 --execute --cap-usd 8; done
+       go python3 batch.py H1_main --data-root "$d" --repeat $r --execute --cap-usd "$(capx 8)"; done; done ;;
+  5) for d in "${CORE[@]}"; do go python3 batch.py learning --data-root "$d" --repeat 1 --execute --cap-usd "$(capx 8)"; done
      go python3 learning.py check --repeat 1 ;;
-  6) for c in D_noroles D_swapmodels D_samemodel; do go python3 batch.py $c --repeat 1 --execute --cap-usd 15; done
-     go python3 batch.py H3_noreview --repeat 1 --execute --cap-usd 4 ;;
-  7) for r in 2 3; do learn learning $r yes "${CORE[@]}"; done ;;
-  8) go python3 batch.py fallback_fixed --repeat 1 --execute --cap-usd 15
-     go python3 batch.py no_lead --repeat 1 --execute --cap-usd 3 ;;
+  6) bash "$0" 6a "${@:2}"; bash "$0" 6b "${@:2}" ;;
+  6a) go python3 batch.py D_noroles --repeat 1 --execute --cap-usd "$(capx 15)"
+      go python3 batch.py H3_noreview --repeat 1 --execute --cap-usd "$(capx 4)" ;;
+  6b) for c in D_swapmodels D_samemodel; do go python3 batch.py $c --repeat 1 --execute --cap-usd "$(capx 15)"; done ;;
+  7) bash "$0" 7a "${@:2}"; bash "$0" 7b "${@:2}" ;;
+  7a) learn learning 2 yes "${CORE[@]}" ;;
+  7b) learn learning 3 yes "${CORE[@]}" ;;
+  8) go python3 batch.py fallback_fixed --repeat 1 --execute --cap-usd "$(capx 15)"
+     go python3 batch.py no_lead --repeat 1 --execute --cap-usd "$(capx 3)" ;;
   B1) afford 72
      for d in "${TENANTS[@]}"; do
-       for r in 1 2 3; do go python3 batch.py H1_main --data-root "$d" --repeat $r --execute --cap-usd 8; done
-       go python3 batch.py learning --data-root "$d" --repeat 1 --execute --cap-usd 8
+       for r in 1 2 3; do go python3 batch.py H1_main --data-root "$d" --repeat $r --execute --cap-usd "$(capx 8)"; done
+       go python3 batch.py learning --data-root "$d" --repeat 1 --execute --cap-usd "$(capx 8)"
      done ;;
   B2) afford 97
      learn learning_broad 1 yes "${ALL[@]}" ;;
   B3) afford 48
-     for r in 1 2 3; do go python3 batch.py H1_main --data-root cptc2019r --repeat $r --execute --cap-usd 16; done
-     go python3 batch.py learning --data-root cptc2019r --repeat 1 --execute --cap-usd 16 ;;
-  B4) afford 80
-     for r in 2 3; do
-       for c in D_noroles D_swapmodels D_samemodel; do go python3 batch.py $c --repeat $r --execute --cap-usd 15; done
-       go python3 batch.py H3_noreview --repeat $r --execute --cap-usd 4
-     done ;;
+     for r in 1 2 3; do go python3 batch.py H1_main --data-root cptc2019r --repeat $r --execute --cap-usd "$(capx 16)"; done
+     go python3 batch.py learning --data-root cptc2019r --repeat 1 --execute --cap-usd "$(capx 16)" ;;
+  B4) bash "$0" B4a "${@:2}"; bash "$0" B4b "${@:2}" ;;
+  B4a|B4b) afford 40
+     r=2; [ "$STAGE" = B4b ] && r=3
+     for c in D_noroles D_swapmodels D_samemodel; do go python3 batch.py $c --repeat $r --execute --cap-usd "$(capx 15)"; done
+     go python3 batch.py H3_noreview --repeat $r --execute --cap-usd "$(capx 4)" ;;
   B5) afford 38
-     for c in D_forcedrev D_rounds1 D_rounds3; do go python3 batch.py $c --repeat 1 --execute --cap-usd 15; done ;;
-  B6) afford 133
-     learn learning_lodo_cptc2018 1 no cptc2018
-     learn learning_lodo_excytin 1 no excytin
-     learn learning_lodo_ainception 1 no ainception
-     learn learning_lodo_guide 1 no guide "${TENANTS[@]}"
-     learn learning_lodo_cptc2019 1 no cptc2019 cptc2019r ;;
+     for c in D_forcedrev D_rounds1 D_rounds3; do go python3 batch.py $c --repeat 1 --execute --cap-usd "$(capx 15)"; done ;;
+  B6) for f in B6a B6b B6c B6d B6e; do bash "$0" $f "${@:2}"; done ;;
+  B6a) afford 21; learn learning_lodo_cptc2018 1 no cptc2018 ;;
+  B6b) afford 22; learn learning_lodo_excytin 1 no excytin ;;
+  B6c) afford 19; learn learning_lodo_ainception 1 no ainception ;;
+  B6d) afford 38; learn learning_lodo_guide 1 no guide "${TENANTS[@]}" ;;
+  B6e) afford 33; learn learning_lodo_cptc2019 1 no cptc2019 cptc2019r ;;
   B7) afford 22
-     go python3 batch.py D_cheap --repeat 1 --execute --cap-usd 5
-     for d in "${ALL[@]}"; do go python3 batch.py D_cheap --data-root "$d" --repeat 1 --execute --cap-usd 4; done ;;
+     go python3 batch.py D_cheap --repeat 1 --execute --cap-usd "$(capx 5)"
+     for d in "${ALL[@]}"; do go python3 batch.py D_cheap --data-root "$d" --repeat 1 --execute --cap-usd "$(capx 4)"; done ;;
   B8) afford 99
      learn learning_2pass 1 yes "${ALL[@]}" ;;
-  B9) afford 118
-     for d in "${ALL[@]}"; do for r in 4 5; do
-       go python3 batch.py H1_main --data-root "$d" --repeat $r --execute --cap-usd "$(cap "$d")"; done; done ;;
+  B9) bash "$0" B9a "${@:2}"; bash "$0" B9b "${@:2}" ;;
+  B9a|B9b) afford 59
+     r=4; [ "$STAGE" = B9b ] && r=5
+     for d in "${ALL[@]}"; do go python3 batch.py H1_main --data-root "$d" --repeat $r --execute --cap-usd "$(capx "$(cap "$d")")"; done ;;
   analyze)
      RUN=1
      go python3 score_all.py

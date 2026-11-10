@@ -316,8 +316,13 @@ def freeze(a, cfg, cond) -> int:
     if scan["test_only_hits"]:
         write_json(TRAIN_DIR / "leak_scan.json", scan)
         raise SystemExit(f"leak: test-only identifiers in {list(scan['test_only_hits'])}; see leak_scan.json")
+    if (dst / "FROZEN.json").exists():  # resumed stage: same training, already frozen
+        if json.loads((dst / "FROZEN.json").read_text())["learned_sha"] == digest(items):
+            print(f"already frozen -> {dst}")
+            return 0
+        raise SystemExit(f"{dst} was frozen from different learning; remove it on purpose to re-freeze")
     if dst.exists():
-        raise SystemExit(f"{dst} exists; remove it on purpose to re-freeze")
+        raise SystemExit(f"{dst} exists without FROZEN.json; remove it on purpose to re-freeze")
     shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns("kanban*", "sessions", "logs"))
     set_learning(dst, on=False)
     frozen = {"frozen_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "from": str(src),
