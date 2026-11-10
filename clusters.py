@@ -95,16 +95,17 @@ def addresses(alerts: list[dict], sigs: list[dict]) -> list[dict]:
             if v in IGNORED:
                 continue
             r = rows.setdefault(v, {"value": v, "as_source": 0, "as_destination": 0, "as_host": 0,
-                                    "source_sigs": Counter(), "destination_sigs": Counter()})
+                                    "source_sigs": Counter(), "destination_sigs": Counter(),
+                                    "host_sigs": Counter(), "peers": set()})
             r[col] += 1
-            if f == "src_ip":
-                r["source_sigs"][sid[sig_key(a)]] += 1
-            elif f == "dst_ip":
-                r["destination_sigs"][sid[sig_key(a)]] += 1
+            key = {"src_ip": "source_sigs", "dst_ip": "destination_sigs", "host": "host_sigs"}[f]
+            r[key][sid[sig_key(a)]] += 1
+            r["peers"].update(a.get(g) for g in ("src_ip", "dst_ip", "host") if a.get(g) not in IGNORED and a.get(g) != v)
     out = []
     for r in sorted(rows.values(), key=lambda r: -(r["as_source"] + r["as_destination"] + r["as_host"])):
-        r["source_sigs"] = [s for s, _ in r["source_sigs"].most_common(3)]
-        r["destination_sigs"] = [s for s, _ in r["destination_sigs"].most_common(3)]
+        for k in ("source_sigs", "destination_sigs", "host_sigs"):
+            r[k] = [s for s, _ in r[k].most_common(3)]
+        r["distinct_peers"] = len(r.pop("peers"))
         out.append(r)
     return out
 
@@ -130,6 +131,47 @@ def build_clusters(alerts: list[dict], gap_s: float = GAP_S) -> list[dict]:
     return out
 
 
+# ATT&CK tactic order (Enterprise, then ICS-only tactics at their usual place). Unknown tactics get no stage.
+TACTIC_ORDER = ["reconnaissance", "resource-development", "initial-access", "execution", "persistence",
+                "privilege-escalation", "defense-evasion", "evasion", "credential-access", "discovery",
+                "lateral-movement", "collection", "command-and-control", "inhibit-response-function",
+                "impair-process-control", "exfiltration", "impact"]
+EARLY = {"reconnaissance", "resource-development", "initial-access"}
+
+
+def _stage(tactic) -> int | None:
+    t = str(tactic or "").strip().lower().replace(" ", "-").replace("_", "-")
+    return TACTIC_ORDER.index(t) if t in TACTIC_ORDER else None
+
+
+def restarts(clusters: list[dict], ann: dict, roles: bool = True) -> dict[str, list[str]]:
+    """Code hint for the agents: clusters where a source returns to reconnaissance / initial access after it was
+    already seen in later-stage activity (execution or later). Sources are attacker-role addresses when roles are
+    used, else source IPs. Noise-labelled rules are ignored. Pure kill-chain order; no dataset knowledge."""
+    sig_ann = (ann or {}).get("signatures", {})
+    by_addr = (ann or {}).get("addresses", {})
+    exec_stage = TACTIC_ORDER.index("execution")
+    latest: dict[str, int] = {}
+    out: dict[str, list[str]] = {}
+    for c in sorted(clusters, key=lambda c: (epoch(c["start"]), c["id"])):
+        tactics = [sig_ann[s].get("tactic") for s, _ in c["sigs"]
+                   if s in sig_ann and not sig_ann[s].get("noise")]
+        stages = [x for x in (_stage(t) for t in tactics) if x is not None]
+        if not stages:
+            continue
+        early = any(TACTIC_ORDER[x] in EARLY for x in stages)
+        if roles:
+            addrs = list(dict.fromkeys(c["src_ips"] + c["dst_ips"] + c["hosts"]))
+            sources = [a for a in addrs if by_addr.get(a) == "attacker"]
+        else:
+            sources = c["src_ips"]
+        for src in sources:
+            if early and latest.get(src, -1) >= exec_stage:
+                out.setdefault(c["id"], []).append(src)
+            latest[src] = max(latest.get(src, -1), max(stages))
+    return out
+
+
 def _short(ts: str) -> str:
     return datetime.fromtimestamp(epoch(ts), tz=timezone.utc).strftime("%m-%d %H:%M:%S")
 
@@ -145,6 +187,7 @@ def table(clusters: list[dict], ann: dict | None = None, roles: bool = True) -> 
     sig_ann = (ann or {}).get("signatures", {})
     by_addr = (ann or {}).get("addresses", {})
     split_roles = bool(ann) and roles
+    flags = restarts(clusters, ann, roles) if ann else {}
     lines = [f"# {len(clusters)} clusters. Columns: id | time span (UTC) | alerts | detectors | addresses"
              + (" by role (attacker / target / infra / other)" if split_roles else " (src / dst / host)" if ann else "")
              + " | users | rules (sig x count" + (", technique, tactic, noise" if ann else "") + ") | example event_id"]
@@ -171,7 +214,9 @@ def table(clusters: list[dict], ann: dict | None = None, roles: bool = True) -> 
         span = _short(c["start"]) + ("" if c["start"] == c["end"] else "-" + _short(c["end"])[6:])
         lines.append(f"{c['id']} | {span} | {c['n']} | {_lst(c['detectors'])} | {addr_txt} | "
                      f"users: {_lst(c['users']) or '-'} | {'; '.join(rules)}{more}"
-                     + (f" | noise {noise}/{c['n']}" if ann else "") + f" | e.g. {c['event_ids'][0]}")
+                     + (f" | noise {noise}/{c['n']}" if ann else "")
+                     + (f" | restart: {_lst(flags[c['id']])}" if c["id"] in flags else "")
+                     + f" | e.g. {c['event_ids'][0]}")
     return "\n".join(lines) + "\n"
 
 

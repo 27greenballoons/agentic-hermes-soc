@@ -40,6 +40,13 @@ def run_cost(run_dir: Path) -> tuple[float, bool]:
     return total, complete
 
 
+def soul_hashes(home: Path) -> dict:
+    """Short hash of each role prompt as copied into this run's home, so results can be tied to a prompt version."""
+    import hashlib
+    return {p.parent.name: hashlib.sha256(p.read_bytes()).hexdigest()[:12]
+            for p in sorted((home / "profiles").glob("*/SOUL.md"))}
+
+
 def check_version(cfg: dict, cfg_path: Path, execute: bool) -> str:
     v = hermes_version()
     pin = cfg.get("hermes_version_pin")
@@ -80,13 +87,16 @@ def main(argv=None) -> int:
         return 0
 
     home = out / "home"
+    if cond.get("learning") and not (home / "FROZEN.json").exists():
+        raise SystemExit("learning runs only from a frozen home: run learning.py train, then learning.py freeze")
     if not home.exists():
         make_fresh_home(home)
         apply_models(home, {**cfg["models"], **cond.get("models_override", {})})
     caller = HermesCaller(home=home, timeout=a.timeout)
     write_json(out / "run.json", {"condition": f"hermes-{cond['mode']}", "run_id": out.name,
                                   "experiment": a.condition, "repeat": a.repeat, "hermes_version": version,
-                                  "models": cfg["models"], "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+                                  "models": cfg["models"], "soul_sha256": soul_hashes(home),
+                                  "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     failures, log = 0, out / "failures.log"
     for w in todo:
         spent, complete = run_cost(out)

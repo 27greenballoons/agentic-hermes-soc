@@ -246,6 +246,8 @@ def score_run(run_dir: Path, split: str, data_dir: Path = DATA_DIR) -> dict:
             res["citations"] = c
             cites.update(c)
         u = read_usage(run_dir / "usage" / f"{w}.json")
+        if u.get("cost_usd") is None:  # kanban runs write one board-level file per window
+            u = read_usage(run_dir / "usage" / f"{w}.board.json")
         if u.get("cost_usd") is not None:
             res["cost_usd"] = u["cost_usd"]
             cost += u["cost_usd"]

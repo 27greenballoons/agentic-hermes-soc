@@ -124,6 +124,16 @@
    "roles": false,
    "purpose": "Address-roles ablation: same team, models, clusters and prompts as H1_main, but the Analyst labels signatures only and the table shows addresses as src / dst / host. H1_main minus D_noroles on F1 and FCR tests ACE's open question (did one mixed source/target column make its Correlator merge campaigns through shared servers?)"
   },
+  "D_swapmodels": {
+   "mode": "kanban",
+   "windows": "test_windows",
+   "rounds": 2,
+   "models_override": {
+    "correlator": "anthropic/claude-sonnet-5.5",
+    "lead": "x-ai/grok-4.3"
+   },
+   "purpose": "Where the model budget pays: the strong model (Lead's Claude Sonnet 5.5) does the grouping and the cheaper Grok 4.3 reviews. H1_main minus D_swapmodels on F1, FCR and cost, on the 25-window subset"
+  },
   "fallback_fixed": {
    "mode": "fixed",
    "windows": "test_windows",
@@ -139,6 +149,14 @@
    "windows": "dev_windows",
    "rounds": 2,
    "purpose": "stage 1: pilot on the 10 dev windows (both datasets); tune prompts here, never on test"
+  },
+  "learning": {
+   "mode": "kanban",
+   "windows": "test_all",
+   "rounds": 2,
+   "learning": true,
+   "train_windows": "dev_windows",
+   "purpose": "H5: the same team after a training pass over the 10 dev windows with memory and skills on and an analyst's scored feedback after each window (learning.py train), frozen (learning.py freeze), then run on all 50 test windows with no feedback. Compared with H1_main on the same windows, by dev/test overlap stratum (compare.py --by-overlap)"
   }
  },
  "test_all": [

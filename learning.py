@@ -1,0 +1,304 @@
+"""H5, the learning arm: does a team that learned from analyst feedback on dev do better on test?
+
+Hermes can keep memory and write its own skills; a hand-built pipeline can't. This arm turns that on for a
+training pass over the dev windows, freezes what the team learned, then runs the test windows from the frozen
+copy with no feedback, so the measured run is as controlled as H1_main.
+
+    python learning.py train  [--execute --cap-usd 8]   # dev windows in order, memory + skills on, feedback after each
+    python learning.py freeze                            # copy the home, writes off, leak scan, FROZEN.json
+    python batch.py learning --execute --cap-usd ...     # test windows from the frozen home (refuses without FROZEN.json)
+    python learning.py check                             # after the test run: memory and skills unchanged?
+
+Feedback is what a senior analyst would give after scoring a window against its labels (dev labels are allowed
+here; this is the training step): the scores, which groups mixed campaigns, which campaigns were split or left in
+background, and a file mapping each cluster to its true campaign so the agent can study the raw alerts. The
+feedback card asks for lessons that would hold on a different network; it never states a lesson. Nothing here
+encodes knowledge about a dataset: what the team saves is its own.
+
+Controls: the training home starts with no bundled skills (`.no-bundled-skills`, so every skill in it was written
+by the team), the memory and skill nudges and the curator are off (writes happen only on feedback cards, in the
+open), and the test home has the memory tool removed. A leak scan refuses to freeze if a memory or skill contains
+an identifier that occurs only in test windows (event id, window id, host, IP, user).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import yaml
+
+import batch
+import hscore
+import kanban_runner as kr
+from common import DATA_DIR, HERE, HERMES_PROFILES, apply_models, make_fresh_home, read_window, write_json
+
+CONDITION = "learning"
+TRAIN_DIR = HERE / "runs" / "learning-train"
+LEARNERS = ("correlator", "lead")  # the roles whose output is scored; the Analyst's labels are not scored directly
+ESSENTIAL_SKILLS = {"hermes-agent"}
+
+
+# --- homes -------------------------------------------------------------------------------------------------
+
+def _profile_cfg(home: Path, profile: str) -> Path:
+    return home / "profiles" / profile / "config.yaml"
+
+
+def set_learning(home: Path, on: bool) -> None:
+    """Training: memory + skills tools on, nudges and curator off. Frozen: memory injected but the memory tool
+    removed; skills stay readable (skill_manage shares the toolset, so `check` verifies nothing changed)."""
+    for p in HERMES_PROFILES:
+        path = _profile_cfg(home, p)
+        cfg = yaml.safe_load(path.read_text()) or {}
+        mem = cfg.setdefault("memory", {})
+        mem.update({"memory_enabled": True, "user_profile_enabled": False, "nudge_interval": 0})
+        cfg.setdefault("skills", {})["creation_nudge_interval"] = 0
+        cfg.setdefault("curator", {})["enabled"] = False
+        tools = cfg.setdefault("platform_toolsets", {}).setdefault("cli", [])
+        for t in ("memory", "skills"):
+            if t not in tools:
+                tools.append(t)
+        if not on:
+            tools.remove("memory")
+        path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+        (home / "profiles" / p / ".no-bundled-skills").touch()
+
+
+def make_train_home(home: Path, cfg: dict, cond: dict) -> None:
+    make_fresh_home(home)
+    apply_models(home, {**cfg["models"], **cond.get("models_override", {})})
+    set_learning(home, on=True)
+
+
+def learned(home: Path) -> dict:
+    """What the team wrote: memory files and non-essential skills, each with a hash and its text."""
+    out = {}
+    for p in HERMES_PROFILES:
+        base = home / "profiles" / p
+        for f in sorted((base / "memories").glob("*.md")):
+            out[f"{p}/memories/{f.name}"] = f.read_text(errors="replace")
+        for md in sorted((base / "skills").rglob("SKILL.md")):
+            if md.parent.name in ESSENTIAL_SKILLS or ".archive" in md.parts:
+                continue
+            text = "\n".join(x.read_text(errors="replace") for x in sorted(md.parent.rglob("*")) if x.is_file())
+            out[f"{p}/skills/{md.parent.relative_to(base / 'skills')}"] = text
+    return out
+
+
+def digest(items: dict) -> dict:
+    return {k: hashlib.sha256(v.encode()).hexdigest()[:16] for k, v in items.items()}
+
+
+# --- feedback ----------------------------------------------------------------------------------------------
+
+def cluster_truth(cl: list[dict], labels: dict) -> dict[str, str]:
+    """Each cluster's majority true campaign (or background) on a dev window."""
+    out = {}
+    for c in cl:
+        votes = Counter(labels.get(e, "background") for e in c["event_ids"])
+        out[c["id"]] = votes.most_common(1)[0][0]
+    return out
+
+
+def feedback(window_id: str, work: Path, split: str = "dev") -> tuple[str, dict]:
+    """Scored review of the team's final answer, as text for the feedback card plus the data behind it."""
+    ids = hscore.load_jsonl_ids(DATA_DIR / "windows" / split / f"{window_id}.jsonl")
+    labels = json.loads((DATA_DIR / "truth" / split / f"{window_id}.json").read_text())["labels"]
+    cl = json.loads((work / "clusters.json").read_text())
+    truth = cluster_truth(cl, labels)
+    names = {c: chr(ord("A") + i) for i, c in enumerate(sorted({v for v in truth.values() if v != "background"}))}
+    named = {k: names.get(v, "background") for k, v in truth.items()}
+    pred = json.loads((work.parent.parent / "predictions" / f"{window_id}.json").read_text())
+    sc = hscore.score_window(pred, ids, labels)
+    final = json.loads((work / kr.FINAL).read_text())
+    lines = [f"Analyst review of window {window_id} (scored against the labels).",
+             f"Pairwise F1 {sc['f1']:.2f} (precision {sc['precision']:.2f}, recall {sc['recall']:.2f}); "
+             f"false correlation rate {sc['fcr']:.2f}; {sc['n_campaigns']} true campaigns, {sc['n_groups']} groups.",
+             "Your groups:"]
+    placed = set()
+    for g in final.get("groups", []):
+        ks = [k for k in g.get("clusters", []) if k in truth]
+        placed.update(ks)
+        mix = Counter(named[k] for k in ks)
+        lines.append(f"- {g.get('group_id')}: {len(ks)} clusters, true campaigns " +
+                     ", ".join(f"{n} x{c}" for n, c in mix.most_common()))
+    lines.append("True campaigns:")
+    for c, n in sorted(names.items(), key=lambda x: x[1]):
+        mine = [k for k, v in truth.items() if v == c]
+        where = Counter(next((g.get("group_id") for g in final.get("groups", []) if k in g.get("clusters", [])),
+                             "background/unassigned") for k in mine)
+        lines.append(f"- {n}: {len(mine)} clusters, placed in " + ", ".join(f"{w} x{x}" for w, x in where.most_common()))
+    bg_grouped = sum(1 for k in placed if named[k] == "background")
+    lines.append(f"Background clusters put into a group: {bg_grouped}.")
+    write_json(work / "feedback_truth.json", {"cluster_campaign": named,
+                                              "note": "dev labels, for the learning arm's training step only"})
+    data = {"window_id": window_id, "f1": sc["f1"], "precision": sc["precision"], "recall": sc["recall"],
+            "fcr": sc["fcr"], "n_campaigns": sc["n_campaigns"], "n_groups": sc["n_groups"]}
+    return "\n".join(lines), data
+
+
+def feedback_body(window_id: str, work: Path, review: str, role: str) -> str:
+    what = "grouping" if role == "correlator" else "review and final answer"
+    return (f"{review}\n\nThe cluster-to-campaign map is in {work}/feedback_truth.json; your files for this window are "
+            f"in {work} (annotated_table.txt, clusters.json, window.jsonl, groups*.json, {kr.FINAL}). Study where your "
+            f"{what} went wrong or right and what in the evidence would have shown it. Then save what you learned with "
+            f"the memory tool, or as a skill if it is a reusable procedure. Save only lessons that would hold on a "
+            f"different network with different hosts, addresses, rules and campaigns: no window ids, event ids, cluster "
+            f"ids, hostnames, IP addresses or user names. Merge with and correct what you already saved rather than "
+            f"appending; keep memory short. If nothing general follows from this window, save nothing. Then call "
+            f"kanban_complete with a one-line summary of what you saved.")
+
+
+def run_feedback(board: kr.Board, window_id: str, work: Path, cfg: dict, cond: dict, run_name: str,
+                 timeout=1200, poll=15) -> dict:
+    review, data = feedback(window_id, work)
+    (work / "feedback.txt").write_text(review + "\n")
+    m = kr.models_for(cfg, cond)
+    tids = [board.create(f"{window_id}: feedback {r}", feedback_body(window_id, work, review, r), r, m[r],
+                         f"{run_name}:{window_id}:feedback:{r}", workspace=work) for r in LEARNERS]
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        board.cli("dispatch", "--max", "2", check=False)
+        st = {t["id"]: t.get("status") for t in board.tasks() if t["id"] in tids}
+        if all(s in kr.TERMINAL for s in st.values()):
+            break
+        if any(s in kr.STOPPED for s in st.values()):
+            raise RuntimeError(f"{window_id}: a feedback card stopped: {st}")
+        time.sleep(poll)
+    else:
+        raise RuntimeError(f"{window_id}: feedback cards timed out")
+    cost, missing = 0.0, False
+    for t in tids:
+        c = kr.runs_cost(board.home, board.runs(t))
+        if c is None:
+            missing = True
+        else:
+            cost += c
+    write_json(work.parent.parent / "usage" / f"{window_id}.feedback.json", {"cost_usd": None if missing else cost})
+    return data
+
+
+# --- leak scan ---------------------------------------------------------------------------------------------
+
+def identifiers(split: str, windows: list[str]) -> set[str]:
+    out = set(windows)
+    for w in windows:
+        for a in read_window(w, split):
+            out.add(a["event_id"])
+            out.update(str(a[f]) for f in ("host", "src_ip", "dst_ip", "user") if a.get(f) not in (None, ""))
+    return out
+
+
+def leak_scan(items: dict, cfg: dict) -> dict:
+    """Test-only identifiers are a leak (refuse to freeze). Dev identifiers are reported: the feedback card asks
+    for general lessons, so window-specific content is a finding about how the team learns, not a block."""
+    dev = identifiers("dev", cfg["dev_windows"])
+    test_only = identifiers("test", cfg["test_all"]) - dev
+    tok = lambda text: set(re.findall(r"[A-Za-z0-9_.:\-]{3,}", text))
+    leaks, dev_specific = defaultdict(list), defaultdict(list)
+    for k, text in items.items():
+        t = tok(text)
+        leaks[k] = sorted(t & test_only)
+        dev_specific[k] = sorted(t & dev)
+    return {"test_only_hits": {k: v for k, v in leaks.items() if v},
+            "dev_identifier_hits": {k: v for k, v in dev_specific.items() if v}}
+
+
+# --- commands ----------------------------------------------------------------------------------------------
+
+def train(a, cfg, cond) -> int:
+    home = TRAIN_DIR / "home"
+    wins = cfg[cond.get("train_windows", "dev_windows")]
+    todo = [w for w in wins if not (TRAIN_DIR / "usage" / f"{w}.feedback.json").exists()]
+    print(f"learning train: {len(wins)} dev windows in order, {len(wins) - len(todo)} done -> {TRAIN_DIR}")
+    if not a.execute:
+        print("dry run: nothing called. Add --execute and --cap-usd.")
+        return 0
+    version = batch.check_version(cfg, a.config, True)
+    if not home.exists():
+        make_train_home(home, cfg, cond)
+    write_json(TRAIN_DIR / "run.json", {"condition": "hermes-learning-train", "run_id": TRAIN_DIR.name,
+                                        "experiment": CONDITION, "hermes_version": version, "models": cfg["models"],
+                                        "soul_sha256": batch.soul_hashes(home),
+                                        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    board = kr.Board(home, TRAIN_DIR.name)
+    board.init()
+    log = []
+    for w in todo:
+        spent, complete = batch.run_cost(TRAIN_DIR)
+        if not complete:
+            print("a window reported no cost; stopping (cap cannot be enforced)")
+            return 4
+        if spent >= a.cap_usd:
+            print(f"cap reached: ${spent:.2f}; stopping. Re-run to resume.")
+            return 2
+        t0 = time.time()
+        if not (TRAIN_DIR / "predictions" / f"{w}.json").exists():
+            kr.run_window(w, TRAIN_DIR, cond, cfg, home, TRAIN_DIR.name)
+        d = run_feedback(board, w, TRAIN_DIR / "work" / w, cfg, cond, TRAIN_DIR.name)
+        d["learned"] = digest(learned(home))
+        log.append(d)
+        with (TRAIN_DIR / "training_log.jsonl").open("a") as f:
+            f.write(json.dumps(d) + "\n")
+        print(f"{w}: F1 {d['f1']:.3f}, fcr {d['fcr']:.2f}, {time.time() - t0:.0f}s, learned items {len(d['learned'])}")
+    spent, _ = batch.run_cost(TRAIN_DIR)
+    print(f"done. spent ${spent:.2f}")
+    return 0
+
+
+def freeze(a, cfg, cond) -> int:
+    src = TRAIN_DIR / "home"
+    dst = batch.run_dir_for(CONDITION, a.repeat) / "home"
+    if not (TRAIN_DIR / "usage" / f"{cfg[cond.get('train_windows', 'dev_windows')][-1]}.feedback.json").exists():
+        raise SystemExit("training is not finished")
+    items = learned(src)
+    scan = leak_scan(items, cfg)
+    if scan["test_only_hits"]:
+        write_json(TRAIN_DIR / "leak_scan.json", scan)
+        raise SystemExit(f"leak: test-only identifiers in {list(scan['test_only_hits'])}; see leak_scan.json")
+    if dst.exists():
+        raise SystemExit(f"{dst} exists; remove it on purpose to re-freeze")
+    shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns("kanban*", "sessions", "logs"))
+    set_learning(dst, on=False)
+    frozen = {"frozen_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "from": str(src),
+              "learned_sha": digest(items), "leak_scan": scan, "soul_sha256": batch.soul_hashes(dst)}
+    write_json(dst / "FROZEN.json", frozen)
+    (TRAIN_DIR / "learned_snapshot.md").write_text(
+        "".join(f"## {k}\n\n{v}\n\n" for k, v in items.items()) or "(nothing learned)\n")
+    print(f"frozen -> {dst}: {len(items)} learned items; dev identifiers in {len(scan['dev_identifier_hits'])} of them")
+    return 0
+
+
+def check(a, cfg, cond) -> int:
+    home = batch.run_dir_for(CONDITION, a.repeat) / "home"
+    frozen = json.loads((home / "FROZEN.json").read_text())
+    now = digest(learned(home))
+    changed = sorted(k for k in set(now) | set(frozen["learned_sha"]) if now.get(k) != frozen["learned_sha"].get(k))
+    print("unchanged" if not changed else f"CHANGED during the test run: {changed}")
+    return 1 if changed else 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("action", choices=("train", "freeze", "check"))
+    ap.add_argument("--config", type=Path, default=HERE / "configs" / "experiments.json")
+    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--execute", action="store_true")
+    ap.add_argument("--cap-usd", type=float, default=8.0)
+    a = ap.parse_args(argv)
+    cfg = json.loads(a.config.read_text())
+    cond = cfg["conditions"][CONDITION]
+    return {"train": train, "freeze": freeze, "check": check}[a.action](a, cfg, cond)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -96,7 +96,8 @@ def card_bodies(window_id: str, work: Path, rounds: int, roles: bool = True) -> 
     """Card text per stage. roles=False (D_noroles) overrides the role prompts: the Analyst labels signatures only,
     and the Correlator and Lead are told the table has no address roles."""
     files = (f"the annotated cluster table {work}/annotated_table.txt (one line per cluster; never split a cluster), "
-             f"cluster membership in {work}/clusters.json")
+             f"cluster membership in {work}/clusters.json, and the raw alerts in {work}/window.jsonl (one JSON alert "
+             f"per line with its message; search it for evidence rather than reading it whole)")
     note = "" if roles else NOROLES_NOTE
     if roles:
         analyst = (f"Window {window_id}. Read the distinct alert rules in {work}/signatures.json and the hosts and IPs in "
@@ -111,11 +112,13 @@ def card_bodies(window_id: str, work: Path, rounds: int, roles: bool = True) -> 
     return {
         "analyst": analyst,
         "correlator": (f"Window {window_id}. {note}Read {files}. Group clusters into candidate campaigns. Write "
-                       f"{work}/groups0.json as {{\"groups\":[{{\"group_id\",\"clusters\",\"rationale\"}}]}}; every "
-                       f"rationale cites real event_ids. Then call kanban_complete."),
+                       f"{work}/groups0.json as {{\"groups\":[{{\"group_id\",\"clusters\",\"rationale\"}}],\"background\":[...]}} "
+                       f"with every cluster exactly once in a group or in background; every rationale cites real "
+                       f"event_ids. Then call kanban_complete."),
         "lead": (f"Window {window_id}. {note}{'Repeat that note in any revision card you create. ' if note else ''}Review the Correlator's groups in {work}/groups0.json against {files}. Write the "
                  f"final answer to {work}/{FINAL} as {{\"groups\":[{{\"group_id\",\"clusters\",\"confidence\","
-                 f"\"rationale\"}}],\"review_rounds\":N}}; every rationale cites real event_ids. "
+                 f"\"rationale\"}}],\"background\":[...],\"review_rounds\":N}} with every cluster exactly once in a group "
+                 f"or in background; every rationale cites real event_ids. "
                  + (f"You may request up to {rounds} revision round(s): create a correlator card with specific "
                     f"feedback (it writes groups<k>.json, k = round number) and a new lead card that depends on it and "
                     f"reviews that file, then complete this card without writing {FINAL}. The final answer must come "
@@ -242,6 +245,17 @@ def final_review(work: Path, final_groups: list[dict], n_corr: int, n_lead: int,
             if files else None}
 
 
+def coverage(ans: dict, cl: list[dict]) -> dict:
+    """Every cluster should be in exactly one group or in background. Clusters in neither are left out of the
+    prediction (as before) and counted, so a silently dropped cluster shows up as a repair."""
+    ids = {c["id"] for c in cl}
+    grouped = {k for g in ans.get("groups", []) for k in g.get("clusters", [])}
+    bg = set(ans.get("background") or [])
+    return {"background_list_missing": int("background" not in ans),
+            "unassigned_clusters": len(ids - grouped - bg),
+            "grouped_and_background": len(grouped & bg)}
+
+
 def collect_window(board: Board, window_id: str, run_dir: Path, cond: dict) -> dict:
     work = run_dir / "work" / window_id
     final = work / FINAL
@@ -250,9 +264,11 @@ def collect_window(board: Board, window_id: str, run_dir: Path, cond: dict) -> d
     ans = json.loads(final.read_text())
     valid = {a["event_id"] for a in read_window(window_id)}
     cl = json.loads((work / "clusters.json").read_text())
+    cover = coverage(ans, cl)
     expanded, crep = clusters.expand(ans.get("groups", []), cl)
     groups, repairs = clean_groups(expanded, valid)
     repairs.update(crep)
+    repairs.update(cover)
     ann_rep = work / "annotation_repairs.json"
     if ann_rep.exists():
         repairs.update(json.loads(ann_rep.read_text()))
