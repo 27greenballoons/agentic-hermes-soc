@@ -43,6 +43,7 @@ class Board:
 
     def __init__(self, home: Path, run_name: str):
         self.slug = slug(run_name)
+        self.home = Path(home)
         self.env = dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_BOARD=self.slug)
 
     def cli(self, *args, check=True) -> str:
@@ -87,18 +88,32 @@ def models_for(cfg: dict, cond: dict) -> dict:
     return {**cfg["models"], **cond.get("models_override", {})}
 
 
-def card_bodies(window_id: str, work: Path, rounds: int) -> dict:
+NOROLES_NOTE = ("This run has no address roles: the table shows addresses as src / dst / host, not by role "
+                "(attacker / target / infra); ignore any role instructions in your role prompt. ")
+
+
+def card_bodies(window_id: str, work: Path, rounds: int, roles: bool = True) -> dict:
+    """Card text per stage. roles=False (D_noroles) overrides the role prompts: the Analyst labels signatures only,
+    and the Correlator and Lead are told the table has no address roles."""
     files = (f"the annotated cluster table {work}/annotated_table.txt (one line per cluster; never split a cluster), "
              f"cluster membership in {work}/clusters.json")
+    note = "" if roles else NOROLES_NOTE
+    if roles:
+        analyst = (f"Window {window_id}. Read the distinct alert rules in {work}/signatures.json and the hosts and IPs in "
+                   f"{work}/addresses.json. Label them as your role prompt describes. Write the result to "
+                   f"{work}/annotations.json as {{\"signatures\":[...],\"addresses\":[...]}} with every sig and every "
+                   f"address exactly once. Then call kanban_complete with a one-line summary.")
+    else:
+        analyst = (f"Window {window_id}. Read the distinct alert rules in {work}/signatures.json. Label signatures only "
+                   f"(technique, tactic, noise) as your role prompt describes; do not label addresses or give address "
+                   f"roles. Write the result to {work}/annotations.json as {{\"signatures\":[...],\"addresses\":[]}} "
+                   f"with every sig exactly once. Then call kanban_complete with a one-line summary.")
     return {
-        "analyst": (f"Window {window_id}. Read the distinct alert rules in {work}/signatures.json and the hosts and IPs in "
-                    f"{work}/addresses.json. Label them as your role prompt describes. Write the result to "
-                    f"{work}/annotations.json as {{\"signatures\":[...],\"addresses\":[...]}} with every sig and every "
-                    f"address exactly once. Then call kanban_complete with a one-line summary."),
-        "correlator": (f"Window {window_id}. Read {files}. Group clusters into candidate campaigns. Write "
+        "analyst": analyst,
+        "correlator": (f"Window {window_id}. {note}Read {files}. Group clusters into candidate campaigns. Write "
                        f"{work}/groups0.json as {{\"groups\":[{{\"group_id\",\"clusters\",\"rationale\"}}]}}; every "
                        f"rationale cites real event_ids. Then call kanban_complete."),
-        "lead": (f"Window {window_id}. Review the Correlator's groups in {work}/groups0.json against {files}. Write the "
+        "lead": (f"Window {window_id}. {note}{'Repeat that note in any revision card you create. ' if note else ''}Review the Correlator's groups in {work}/groups0.json against {files}. Write the "
                  f"final answer to {work}/{FINAL} as {{\"groups\":[{{\"group_id\",\"clusters\",\"confidence\","
                  f"\"rationale\"}}],\"review_rounds\":N}}; every rationale cites real event_ids. "
                  + (f"You may request up to {rounds} revision round(s): create a correlator card with specific "
@@ -116,7 +131,7 @@ def plan_window(board: Board, window_id: str, run_dir: Path, cond: dict, cfg: di
     work.mkdir(parents=True, exist_ok=True)
     (work / "window.jsonl").write_text("".join(json.dumps(a) + "\n" for a in alerts))
     clusters.prepare(work, alerts, cfg.get("cluster_gap_s", clusters.GAP_S))
-    m, bodies = models_for(cfg, cond), card_bodies(window_id, work, cond.get("rounds", 2))
+    m, bodies = models_for(cfg, cond), card_bodies(window_id, work, cond.get("rounds", 2), cond.get("roles", True))
     ids, prev = {}, []
     for stage in ("analyst", "correlator", "lead"):
         tid = board.create(f"{window_id}: {stage}", bodies[stage], stage, m[stage],
@@ -130,7 +145,7 @@ def window_tasks(board: Board, window_id: str) -> list[dict]:
     return [t for t in board.tasks() if str(t.get("title", "")).startswith(f"{window_id}:")]
 
 
-def maybe_annotate(board: Board, window_id: str, work: Path) -> bool:
+def maybe_annotate(board: Board, window_id: str, work: Path, roles: bool = True) -> bool:
     """Once the Analyst card is finished, join its labels onto the cluster table (code, not a model). Runs before
     every dispatch, so the Correlator card cannot start before annotated_table.txt exists."""
     if (work / "annotated_table.txt").exists():
@@ -139,17 +154,17 @@ def maybe_annotate(board: Board, window_id: str, work: Path) -> bool:
             if t.get("assignee") == "analyst" and t.get("status") in TERMINAL]
     if not done:
         return False
-    clusters.annotate(work)
+    clusters.annotate(work, roles)
     return True
 
 
-def wait_window(board: Board, window_id: str, run_dir: Path, poll=15, timeout=1800) -> str:
+def wait_window(board: Board, window_id: str, run_dir: Path, poll=15, timeout=1800, roles: bool = True) -> str:
     """Dispatch ready cards and poll until the window's final.json exists, a card blocks, or time runs out."""
     work = run_dir / "work" / window_id
     final = work / FINAL
     t0 = time.time()
     while time.time() - t0 < timeout:
-        maybe_annotate(board, window_id, work)
+        maybe_annotate(board, window_id, work, roles)
         board.cli("dispatch", "--max", "3", check=False)
         ts = window_tasks(board, window_id)
         if final.exists() and all(t.get("status") in TERMINAL for t in ts):
@@ -160,26 +175,60 @@ def wait_window(board: Board, window_id: str, run_dir: Path, poll=15, timeout=18
     return "timeout"
 
 
+def session_cost(home: Path, profile: str, session_id: str) -> float | None:
+    """Hermes' own per-session cost record (profiles/<profile>/state.db, table session_model_usage). The kanban
+    run records carry no cost, so this is where a card's spend lives. Actual cost wins when the provider gave
+    one; otherwise the estimate. None when the session or its cost is missing."""
+    db = Path(home) / "profiles" / profile / "state.db"
+    if not db.exists() or not session_id:
+        return None
+    import sqlite3
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        rows = con.execute("select estimated_cost_usd, actual_cost_usd from session_model_usage "
+                           "where session_id = ?", (session_id,)).fetchall()
+    finally:
+        con.close()
+    vals = [a if a else e for e, a in rows if (a or e) is not None]
+    return sum(vals) if vals else None
+
+
+def runs_cost(home: Path, runs) -> float | None:
+    """Cost of every attempt of one card: board cost fields if Hermes ever adds them, else the worker sessions."""
+    u = usage_from_obj(runs).get("cost_usd")
+    if u is not None:
+        return u
+    total, seen = 0.0, False
+    for r in runs if isinstance(runs, list) else []:
+        sid = ((r or {}).get("metadata") or {}).get("worker_session_id")
+        c = session_cost(home, r.get("profile", ""), sid)
+        if c is None:
+            return None  # one attempt without a cost makes the card's cost unknown
+        total, seen = total + c, True
+    return total if seen else None
+
+
 def snapshot(board: Board, window_id: str, run_dir: Path) -> dict:
     """Save the board's record of the window (the delegation log) and return summary counts and cost."""
     out = run_dir / "board" / window_id
     ts = window_tasks(board, window_id)
-    log, cost, seen_cost = [], 0.0, False
+    log, cost, missing = [], 0.0, False
     for t in ts:
         tid = t.get("id")
         runs = board.runs(tid)
         write_json(out / f"{tid}.json", {"task": board.show(tid), "runs": runs})
-        u = usage_from_obj(runs)
-        if u.get("cost_usd") is not None:
-            cost += u["cost_usd"]
-            seen_cost = True
+        c = runs_cost(board.home, runs)
+        if c is None:
+            missing = True
+        else:
+            cost += c
         log.append({"id": tid, "title": t.get("title"), "assignee": t.get("assignee"), "status": t.get("status"),
                     "attempts": len(runs) if isinstance(runs, list) else None})
     write_json(out / "log.json", log)
     n_corr = sum(1 for e in log if e["assignee"] == "correlator")
     n_lead = sum(1 for e in log if e["assignee"] == "lead")
     return {"log": log, "revisions": max(0, n_corr - 1), "lead_cards": n_lead,
-            "cost_usd": cost if seen_cost else None}
+            "cost_usd": None if missing or not ts else cost}
 
 
 def final_review(work: Path, final_groups: list[dict], n_corr: int, n_lead: int, cl: list[dict]) -> dict:
@@ -213,8 +262,9 @@ def collect_window(board: Board, window_id: str, run_dir: Path, cond: dict) -> d
               "final_review": final_review(work, expanded, n_corr, snap["lead_cards"], cl),
               "delegations": snap["log"], "repairs": repairs, "mode": "kanban"}
     write_json(work / "answer.json", answer)
-    if snap["cost_usd"] is not None:  # shaped like a usage file so hscore and batch.py read it unchanged
-        write_json(run_dir / "usage" / f"{window_id}.board.json", {"cost_usd": snap["cost_usd"]})
+    # Always written, shaped like a usage file so hscore and batch.py read it unchanged. cost_usd None makes
+    # batch.py stop (the cap cannot be enforced), instead of a missing file silently counting as $0.
+    write_json(run_dir / "usage" / f"{window_id}.board.json", {"cost_usd": snap["cost_usd"]})
     write_prediction(run_dir / "predictions" / f"{window_id}.json", window_id, "hermes-kanban", groups, valid)
     return answer
 
@@ -224,7 +274,7 @@ def run_window(window_id: str, run_dir: Path, cond: dict, cfg: dict, home: Path,
     board = Board(home, run_name)
     board.init()
     plan_window(board, window_id, run_dir, cond, cfg, run_name)
-    status = wait_window(board, window_id, run_dir)
+    status = wait_window(board, window_id, run_dir, roles=cond.get("roles", True))
     if status != "done":
         snapshot(board, window_id, run_dir)
         raise RuntimeError(f"{window_id}: board ended '{status}' (see {run_dir}/board/{window_id})")

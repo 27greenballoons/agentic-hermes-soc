@@ -1,6 +1,6 @@
 {
  "_note": "Mixed datasets (AIT-ADS and StealthCup). test_windows = 12 AIT-ADS + 13 StealthCup, spread over each dataset's size range by rank, chosen before any results. test_all = all 50 for a later full run. Repeat windows: 3 AIT-ADS + 2 StealthCup.",
- "hermes_version_pin": null,
+ "hermes_version_pin": "Hermes Agent v0.21.5+8160.g4ca6f9e (2026.9.24) \u00b7 upstream 4ca6f9e9",
  "models": {
   "lead": "anthropic/claude-sonnet-5.5",
   "analyst": "google/gemini-3.1-flash-lite",
@@ -95,15 +95,16 @@
  "conditions": {
   "H1_main": {
    "mode": "kanban",
-   "windows": "test_windows",
+   "windows": "test_all",
    "rounds": 2,
-   "purpose": "H1/H2: Hermes team on a kanban board, mixed models (Lead/Analyst/Correlator)"
+   "purpose": "H1/H2/H6: Hermes team on a kanban board, mixed models (Lead/Analyst/Correlator); all 50 test windows (25 AIT-ADS / 25 StealthCup, like ACE) x 3 runs (one --repeat per command, fresh Hermes home each)",
+   "repeats": 3
   },
   "H3_noreview": {
    "mode": "kanban",
    "windows": "repeat_windows",
    "rounds": 0,
-   "purpose": "H3 check on the 5 variance windows only: ACE already measured the review step (Reviewer +0.15 to +0.17 F1, FCR 0.51 -> 0.13 on dev), so this is a small replication, not a powered test"
+   "purpose": "H3 check on the 5 repeat_windows only: ACE already measured the review step (Reviewer +0.15 to +0.17 F1, FCR 0.51 -> 0.13 on dev), so this is a small replication, not a powered test"
   },
   "D_samemodel": {
    "mode": "kanban",
@@ -116,12 +117,12 @@
    },
    "purpose": "H4: same model in every role vs the mixed-model team (per-card model override, no profile edits)"
   },
-  "variance": {
+  "D_noroles": {
    "mode": "kanban",
-   "windows": "repeat_windows",
-   "repeats": 3,
+   "windows": "test_windows",
    "rounds": 2,
-   "purpose": "H2 run-to-run variance"
+   "roles": false,
+   "purpose": "Address-roles ablation: same team, models, clusters and prompts as H1_main, but the Analyst labels signatures only and the table shows addresses as src / dst / host. H1_main minus D_noroles on F1 and FCR tests ACE's open question (did one mixed source/target column make its Correlator merge campaigns through shared servers?)"
   },
   "fallback_fixed": {
    "mode": "fixed",

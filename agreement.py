@@ -1,7 +1,7 @@
-"""Cross-run agreement as a confidence signal (H6 extension). Uses the variance runs (same windows, 3 repeats);
+"""Cross-run agreement as a confidence signal (H6 extension). Uses the three H1_main runs (same 50 test windows);
 no extra model calls.
 
-    python agreement.py runs/variance-r1 runs/variance-r2 runs/variance-r3 --split test [--md out.md]
+    python agreement.py runs/H1_main-r1 runs/H1_main-r2 runs/H1_main-r3 --split test [--md out.md]
 
 For every predicted group of 2+ events in one repeat, agreement = mean over the other repeats of the best
 Jaccard overlap between that group and any group of that repeat (1 = the same group appears every time).

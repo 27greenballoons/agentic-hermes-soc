@@ -50,6 +50,27 @@ class Clusters(unittest.TestCase):
             self.assertEqual(rep, {"annotations_missing": 1})
             self.assertIn("attacker:", (Path(d) / "annotated_table.txt").read_text())
 
+    def test_noroles_table_keeps_signatures_drops_roles(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            clusters.prepare(w, read_window("dev-001"))
+            sig = json.loads((w / "signatures.json").read_text())[0]["sig"]
+            addr = json.loads((w / "addresses.json").read_text())[0]["value"]
+            (w / "annotations.json").write_text(json.dumps({
+                "signatures": [{"sig": sig, "technique": "T1046", "tactic": "discovery", "noise": False}],
+                "addresses": [{"value": addr, "role": "attacker"}, {"value": "nope", "role": "target"}]}))
+            rep = clusters.annotate(w, roles=False)
+            txt = (w / "annotated_table.txt").read_text()
+            self.assertIn("src:", txt)
+            self.assertIn("T1046", txt)
+            self.assertNotIn("attacker:", txt)
+            self.assertEqual((rep["unknown_addresses"], rep["unlabelled_addresses"], rep["bad_roles"]), (0, 0, 0))
+            self.assertEqual(json.loads((w / "annotations_clean.json").read_text())["addresses"], {})
+            # default still splits by role and counts the address repairs
+            rep = clusters.annotate(w)
+            self.assertIn("attacker:", (w / "annotated_table.txt").read_text())
+            self.assertEqual(rep["unknown_addresses"], 1)
+
 
 class Baselines(unittest.TestCase):
     def test_gap_rule_chains(self):

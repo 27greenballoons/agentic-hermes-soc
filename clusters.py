@@ -139,17 +139,19 @@ def _lst(xs) -> str:
     return ",".join(map(str, xs[:MAX_LIST])) + (f",+{len(xs) - MAX_LIST}" if len(xs) > MAX_LIST else "")
 
 
-def table(clusters: list[dict], ann: dict | None = None) -> str:
-    """One line per cluster. With annotations, addresses are split by role and rules carry technique/noise."""
+def table(clusters: list[dict], ann: dict | None = None, roles: bool = True) -> str:
+    """One line per cluster. With annotations, addresses are split by role and rules carry technique/noise.
+    roles=False (the D_noroles ablation) keeps the signature labels but shows addresses as src / dst / host."""
     sig_ann = (ann or {}).get("signatures", {})
-    roles = (ann or {}).get("addresses", {})
+    by_addr = (ann or {}).get("addresses", {})
+    split_roles = bool(ann) and roles
     lines = [f"# {len(clusters)} clusters. Columns: id | time span (UTC) | alerts | detectors | addresses"
-             + (" by role (attacker / target / infra / other)" if ann else "")
+             + (" by role (attacker / target / infra / other)" if split_roles else " (src / dst / host)" if ann else "")
              + " | users | rules (sig x count" + (", technique, tactic, noise" if ann else "") + ") | example event_id"]
     for c in clusters:
         addrs = list(dict.fromkeys(c["src_ips"] + c["dst_ips"] + c["hosts"]))
-        if ann:
-            by_role = {r: [a for a in addrs if roles.get(a, "unknown") == r] for r in ROLES}
+        if split_roles:
+            by_role = {r: [a for a in addrs if by_addr.get(a, "unknown") == r] for r in ROLES}
             addr_txt = (f"attacker: {_lst(by_role['attacker']) or '-'} / target: {_lst(by_role['target']) or '-'}"
                         f" / infra: {_lst(by_role['infrastructure']) or '-'} / other: {_lst(by_role['unknown']) or '-'}")
         else:
@@ -185,8 +187,9 @@ def prepare(work: Path, alerts: list[dict], gap_s: float = GAP_S) -> dict:
     return {"clusters": len(cl), "signatures": len(sigs)}
 
 
-def clean_annotations(raw: dict, work: Path) -> tuple[dict, dict]:
-    """Keep only known signatures and addresses with valid values; count every repair."""
+def clean_annotations(raw: dict, work: Path, roles: bool = True) -> tuple[dict, dict]:
+    """Keep only known signatures and addresses with valid values; count every repair. roles=False ignores any
+    address roles (D_noroles) and counts no address repairs."""
     sigs = {s["sig"] for s in json.loads((work / "signatures.json").read_text())}
     addrs = {a["value"] for a in json.loads((work / "addresses.json").read_text())}
     rep = {"unknown_sigs": 0, "unknown_addresses": 0, "bad_roles": 0, "unlabelled_sigs": 0, "unlabelled_addresses": 0}
@@ -198,7 +201,7 @@ def clean_annotations(raw: dict, work: Path) -> tuple[dict, dict]:
             continue
         s_out[k] = {"technique": s.get("technique") or None, "tactic": s.get("tactic") or None,
                     "noise": bool(s.get("noise"))}
-    for a in raw.get("addresses", []) or []:
+    for a in (raw.get("addresses", []) or []) if roles else []:
         v = a.get("value")
         if v not in addrs:
             rep["unknown_addresses"] += 1
@@ -209,22 +212,22 @@ def clean_annotations(raw: dict, work: Path) -> tuple[dict, dict]:
             role = "unknown"
         a_out[v] = role
     rep["unlabelled_sigs"] = len(sigs - set(s_out))
-    rep["unlabelled_addresses"] = len(addrs - set(a_out))
+    rep["unlabelled_addresses"] = len(addrs - set(a_out)) if roles else 0
     return {"signatures": s_out, "addresses": a_out}, rep
 
 
-def annotate(work: Path) -> dict:
+def annotate(work: Path, roles: bool = True) -> dict:
     """Join the Analyst's annotations.json onto the cluster table -> annotated_table.txt. If the Analyst's file is
     missing or unreadable, the table is written without labels and the repair says so (the window still runs)."""
     cl = json.loads((work / "clusters.json").read_text())
     try:
         raw = json.loads((work / "annotations.json").read_text())
-        ann, rep = clean_annotations(raw, work)
+        ann, rep = clean_annotations(raw, work, roles)
         rep["annotations_missing"] = 0
     except (OSError, ValueError):
         ann, rep = {"signatures": {}, "addresses": {}}, {"annotations_missing": 1}
     write_json(work / "annotations_clean.json", ann)
-    (work / "annotated_table.txt").write_text(table(cl, ann))
+    (work / "annotated_table.txt").write_text(table(cl, ann, roles))
     write_json(work / "annotation_repairs.json", rep)
     return rep
 
@@ -310,9 +313,10 @@ def main(argv=None) -> int:
     ap.add_argument("--split", default="dev")
     ap.add_argument("--window", help="print one window's cluster table (no labels)")
     ap.add_argument("--annotate", type=Path, help="work folder: join annotations.json onto the cluster table")
+    ap.add_argument("--no-roles", action="store_true", help="with --annotate: ignore address roles (D_noroles)")
     a = ap.parse_args(argv)
     if a.annotate:
-        print(json.dumps(annotate(a.annotate)))
+        print(json.dumps(annotate(a.annotate, roles=not a.no_roles)))
         return 0
     if a.window:
         print(table(build_clusters(read_window(a.window))))

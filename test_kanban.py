@@ -66,6 +66,32 @@ class Kanban(unittest.TestCase):
         self.assertIn("annotated_table.txt", bodies["correlator"])
         self.assertIn("annotated_table.txt", bodies["lead"])
 
+    def test_noroles_bodies(self):
+        b = kr.card_bodies(W, Path("/x"), 2, roles=False)
+        self.assertIn("signatures only", b["analyst"])
+        self.assertIn('"addresses":[]', b["analyst"])
+        self.assertNotIn("addresses.json", b["analyst"])
+        for k in ("correlator", "lead"):
+            self.assertIn("no address roles", b[k])
+        self.assertIn("revision card", b["lead"])
+        self.assertNotIn("no address roles", kr.card_bodies(W, Path("/x"), 2)["correlator"])
+
+    def test_noroles_plan_and_annotate(self):
+        cond = CFG["conditions"]["D_noroles"]
+        self.assertIs(cond["roles"], False)
+        kr.plan_window(self.board, W, self.run, cond, CFG, self.name)
+        work = self.run / "work" / W
+        for f in ("clusters.json", "signatures.json", "cluster_table.txt"):
+            self.assertTrue((work / f).exists(), f)
+        self.assertIn("signatures only", self.tasks()["analyst"].get("body", "") or
+                      self.board.show(self.tasks()["analyst"]["id"]).__repr__())
+        (work / "annotations.json").write_text(json.dumps({"signatures": [], "addresses": []}))
+        self.board.cli("complete", self.tasks()["analyst"]["id"], "--result", "test")
+        self.assertTrue(kr.maybe_annotate(self.board, W, work, roles=False))
+        txt = (work / "annotated_table.txt").read_text()
+        self.assertIn("src:", txt)
+        self.assertNotIn("attacker:", txt)
+
     def test_plan_writes_cluster_files(self):
         kr.plan_window(self.board, W, self.run, CFG["conditions"]["H1_main"], CFG, self.name)
         work = self.run / "work" / W
@@ -109,6 +135,42 @@ class Kanban(unittest.TestCase):
         kr.plan_window(self.board, W, self.run, cond, CFG, self.name)
         with self.assertRaises(FileNotFoundError):
             kr.collect_window(self.board, W, self.run, cond)
+
+
+class Cost(unittest.TestCase):
+    """The kanban run records carry no cost; it comes from each worker session in the profile's state.db."""
+
+    def setUp(self):
+        import sqlite3
+        self.home = Path(tempfile.mkdtemp())
+        db = self.home / "profiles" / "lead" / "state.db"
+        db.parent.mkdir(parents=True)
+        con = sqlite3.connect(db)
+        con.execute("create table session_model_usage (session_id text, estimated_cost_usd real, actual_cost_usd real)")
+        con.executemany("insert into session_model_usage values (?,?,?)",
+                        [("s1", 0.10, 0.0), ("s1", 0.05, None), ("s2", 0.20, 0.25)])
+        con.commit(); con.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.home)
+
+    def run_(self, sid, profile="lead"):
+        return {"id": 1, "profile": profile, "started_at": 1, "ended_at": 2, "worker_pid": 9,
+                "metadata": {"review_rounds": 0, "worker_session_id": sid}}
+
+    def test_sums_attempts_and_prefers_actual(self):
+        self.assertAlmostEqual(kr.runs_cost(self.home, [self.run_("s1"), self.run_("s2")]), 0.40)
+
+    def test_unknown_session_makes_cost_unknown(self):
+        self.assertIsNone(kr.runs_cost(self.home, [self.run_("s1"), self.run_("nope")]))
+        self.assertIsNone(kr.runs_cost(self.home, [self.run_("s1", profile="analyst")]))
+        self.assertIsNone(kr.runs_cost(self.home, []))
+
+    def test_missing_cost_stops_the_batch(self):
+        import batch
+        run = self.home / "run"
+        common.write_json(run / "usage" / "w.board.json", {"cost_usd": None})
+        self.assertEqual(batch.run_cost(run), (0.0, False))
 
 
 if __name__ == "__main__":

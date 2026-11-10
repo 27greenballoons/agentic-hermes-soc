@@ -145,7 +145,7 @@ def main(argv=None) -> None:
         print(f"{n:<16}{r['mode']:<8}{r['windows'] * r['repeats']:>5}  "
               + "".join(f"{est[s]['conditions'][n]['total']:>9.2f}" for s in SCENARIOS) + f"   {r['per_window']:.2f}")
     print(f"{'TOTAL':<35}" + "".join(f"{est[s]['grand_total']:>9.2f}" for s in SCENARIOS))
-    core = [n for n in ("H1_main", "H3_noreview", "variance") if n in names]  # H1/H2/H3; D_samemodel (H4) is extra
+    core = [n for n in ("H1_main", "H3_noreview") if n in names]  # H1/H2/H3 (H1_main has 3 repeats); D_samemodel (H4) is extra
     if core:
         print(f"{'core (' + '+'.join(core) + ')':<35}" + "".join(
             f"{sum(est[s]['conditions'][n]['total'] for n in core):>9.2f}" for s in SCENARIOS))
