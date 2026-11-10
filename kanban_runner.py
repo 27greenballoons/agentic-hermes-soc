@@ -161,8 +161,24 @@ def maybe_annotate(board: Board, window_id: str, work: Path, roles: bool = True)
     return True
 
 
+QUOTA_ATTEMPTS = 2  # consecutive quota-refused attempts on one card before the window gives up
+
+
+class QuotaExhausted(RuntimeError):
+    """The provider refused calls for quota (e.g. Nous Plus daily usage used up, no credits). Retrying is useless."""
+
+
+def quota_refused(runs) -> bool:
+    """True when a card's last QUOTA_ATTEMPTS attempts all ended rate-limited. Hermes requeues such attempts
+    without counting a failure, so without this check a window waits for its full timeout."""
+    rs = runs if isinstance(runs, list) else []
+    tail = rs[-QUOTA_ATTEMPTS:]
+    return len(tail) == QUOTA_ATTEMPTS and all((x or {}).get("outcome") == "rate_limited" for x in tail)
+
+
 def wait_window(board: Board, window_id: str, run_dir: Path, poll=15, timeout=1800, roles: bool = True) -> str:
-    """Dispatch ready cards and poll until the window's final.json exists, a card blocks, or time runs out."""
+    """Dispatch ready cards and poll until the window's final.json exists, a card blocks, time runs out, or the
+    provider's quota refuses a card twice in a row (raises QuotaExhausted)."""
     work = run_dir / "work" / window_id
     final = work / FINAL
     t0 = time.time()
@@ -174,6 +190,10 @@ def wait_window(board: Board, window_id: str, run_dir: Path, poll=15, timeout=18
             return "done"
         if any(t.get("status") in STOPPED for t in ts):
             return "blocked"
+        for t in ts:
+            if t.get("status") not in TERMINAL and t.get("status") != "todo" and quota_refused(board.runs(t["id"])):
+                raise QuotaExhausted(f"{window_id}: card {t['id']} ({t.get('assignee')}) refused twice for quota; "
+                                     "usage window or credits are used up")
         time.sleep(poll)
     return "timeout"
 

@@ -4,8 +4,9 @@ Hermes can keep memory and write its own skills; a hand-built pipeline can't. Th
 training pass over the dev windows, freezes what the team learned, then runs the test windows from the frozen
 copy with no feedback, so the measured run is as controlled as H1_main.
 
-    python learning.py train  [--execute --cap-usd 8]   # dev windows in order, memory + skills on, feedback after each
-    python learning.py freeze                            # copy the home, writes off, leak scan, FROZEN.json
+    python learning.py train  [--repeat N] [--execute --cap-usd 8]   # runs/learning-train-rN: dev windows in order,
+                                                                   # memory + skills on, feedback after each
+    python learning.py freeze [--repeat N]               # -> runs/learning-rN/home: writes off, leak scan, FROZEN.json
     python batch.py learning --execute --cap-usd ...     # test windows from the frozen home (refuses without FROZEN.json)
     python learning.py check                             # after the test run: memory and skills unchanged?
 
@@ -42,7 +43,8 @@ import kanban_runner as kr
 from common import DATA_DIR, HERE, HERMES_PROFILES, apply_models, make_fresh_home, read_window, write_json
 
 CONDITION = "learning"
-TRAIN_DIR = HERE / "runs" / "learning-train"
+def train_dir(repeat: int) -> Path:
+    return HERE / "runs" / f"learning-train-r{repeat}"
 LEARNERS = ("correlator", "lead")  # the roles whose output is scored; the Analyst's labels are not scored directly
 ESSENTIAL_SKILLS = {"hermes-agent"}
 
@@ -173,6 +175,9 @@ def run_feedback(board: kr.Board, window_id: str, work: Path, cfg: dict, cond: d
             break
         if any(s in kr.STOPPED for s in st.values()):
             raise RuntimeError(f"{window_id}: a feedback card stopped: {st}")
+        for t in tids:
+            if st.get(t) not in kr.TERMINAL and kr.quota_refused(board.runs(t)):
+                raise kr.QuotaExhausted(f"{window_id}: feedback card {t} refused twice for quota")
         time.sleep(poll)
     else:
         raise RuntimeError(f"{window_id}: feedback cards timed out")
@@ -216,6 +221,7 @@ def leak_scan(items: dict, cfg: dict) -> dict:
 # --- commands ----------------------------------------------------------------------------------------------
 
 def train(a, cfg, cond) -> int:
+    TRAIN_DIR = train_dir(a.repeat)
     home = TRAIN_DIR / "home"
     wins = cfg[cond.get("train_windows", "dev_windows")]
     todo = [w for w in wins if not (TRAIN_DIR / "usage" / f"{w}.feedback.json").exists()]
@@ -242,9 +248,13 @@ def train(a, cfg, cond) -> int:
             print(f"cap reached: ${spent:.2f}; stopping. Re-run to resume.")
             return 2
         t0 = time.time()
-        if not (TRAIN_DIR / "predictions" / f"{w}.json").exists():
-            kr.run_window(w, TRAIN_DIR, cond, cfg, home, TRAIN_DIR.name)
-        d = run_feedback(board, w, TRAIN_DIR / "work" / w, cfg, cond, TRAIN_DIR.name)
+        try:
+            if not (TRAIN_DIR / "predictions" / f"{w}.json").exists():
+                kr.run_window(w, TRAIN_DIR, cond, cfg, home, TRAIN_DIR.name)
+            d = run_feedback(board, w, TRAIN_DIR / "work" / w, cfg, cond, TRAIN_DIR.name)
+        except kr.QuotaExhausted as e:
+            print(f"{w}: STOPPED, provider quota: {e}. Re-run to resume.")
+            return 5
         d["learned"] = digest(learned(home))
         log.append(d)
         with (TRAIN_DIR / "training_log.jsonl").open("a") as f:
@@ -256,6 +266,7 @@ def train(a, cfg, cond) -> int:
 
 
 def freeze(a, cfg, cond) -> int:
+    TRAIN_DIR = train_dir(a.repeat)
     src = TRAIN_DIR / "home"
     dst = batch.run_dir_for(CONDITION, a.repeat) / "home"
     if not (TRAIN_DIR / "usage" / f"{cfg[cond.get('train_windows', 'dev_windows')][-1]}.feedback.json").exists():

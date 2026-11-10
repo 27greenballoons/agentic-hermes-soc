@@ -90,6 +90,18 @@
    ],
    "source": "ACE whitepaper s5: 1b = 3600 s AIT-ADS, 900 s StealthCup, fields host/src_ip/dst_ip/user, tuned on the same dev windows; my implementation; only null/empty values are skipped (ACE stop-lists nothing)",
    "ignore": "null_only"
+  },
+  "ace_1b_ext": {
+   "kind": "entity",
+   "param_s": 3600,
+   "entities": [
+    "host",
+    "src_ip",
+    "dst_ip",
+    "user"
+   ],
+   "ignore": "null_only",
+   "source": "ACE 1b on held-out roots: one setting (3600 s, ACE's AIT-ADS value, as /data/ext_datasets/README.md), fields host/src_ip/dst_ip/user, null-only skips; never tuned on these roots"
   }
  },
  "conditions": {

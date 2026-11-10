@@ -73,6 +73,48 @@ class Coverage(unittest.TestCase):
             self.assertIn('"background"', b[k])
 
 
+class SplunkJournal(unittest.TestCase):
+    def test_reads_state_and_events(self):
+        import gzip
+        from ext_adapters.splunk_journal import events
+        def s(op, txt):
+            b = txt.encode()
+            return bytes([op, len(b)]) + b
+        def ev(raw):
+            body = b"\x00" * 8 + b"\x01\x01\x00\x01" + b"\x01" + b"\x18\x0e" + raw.encode()
+            return bytes([0x2B, len(body)]) + body
+        j = (b"\x0a\x01\x05abcd" + s(3, "host::h1") + s(4, "source::a") + s(5, "sourcetype::st1")
+             + bytes([0x1F, 1, 1, 1]) + b"tttt" + ev('{"x":1}')
+             + s(3, "host::h2") + bytes([0x19, 2]) + b"tttt" + ev('{"x":2}'))
+        p = Path(tempfile.mkdtemp()) / "journal.gz"
+        p.write_bytes(gzip.compress(j))
+        out = list(events(p))
+        self.assertEqual(out, [("h1", "a", "st1", b'{"x":1}'), ("h2", "a", "st1", b'{"x":2}')])
+        p.write_bytes(gzip.compress(b"\x0a\x01\x05abcd\x77"))
+        with self.assertRaises(ValueError):  # unknown opcode: stop, never guess
+            list(events(p))
+
+
+class HeldOut(unittest.TestCase):
+    def test_run_dirs_and_roots(self):
+        import batch
+        self.assertEqual(batch.run_dir_for("H1_main", 2, "guide").name, "H1_main-guide-r2")
+        self.assertEqual(batch.run_dir_for("H1_main", 2).name, "H1_main-r2")
+        self.assertEqual(batch.resolve_root("cptc2019"), Path("/data/ext_datasets/cptc2019"))
+        for d in ("guide", "cptc2019"):
+            self.assertEqual(json.loads((Path("/data/ext_datasets") / d / "windows" / "manifest.json")
+                                        .read_text())["dataset"], d)
+
+
+class Quota(unittest.TestCase):
+    def test_quota_refused(self):
+        rl = {"outcome": "rate_limited"}
+        self.assertTrue(kr.quota_refused([{"outcome": "completed"}, rl, rl]))
+        self.assertFalse(kr.quota_refused([rl, {"outcome": "completed"}]))
+        self.assertFalse(kr.quota_refused([rl]))
+        self.assertFalse(kr.quota_refused(None))
+
+
 class Learning(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

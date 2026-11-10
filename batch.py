@@ -153,6 +153,10 @@ def main(argv=None) -> int:
                 ans = run_team(w, out, cond["mode"], caller, cfg["review_rounds"])
             print(f"{w}: {len(ans['groups'])} groups, rounds={ans['review_rounds']}, {time.time() - t0:.0f}s, "
                   f"repairs={sum(ans['repairs'].values())}")
+        except kanban_runner.QuotaExhausted as e:
+            print(f"{w}: STOPPED, provider quota: {e}. Nothing more can run until the usage window resets or "
+                  "credits are added (Nous Portal: Usage/Billing, 'Keep going on credits'). Re-run to resume.")
+            return 5
         except Exception:
             failures += 1
             with log.open("a") as f:

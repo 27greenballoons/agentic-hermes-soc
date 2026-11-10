@@ -34,3 +34,16 @@ datasets:
     split: {dev: [], test: []}     # filled by the adapter from the date split
     windows: {dev: 2, test: 12, sizes: [3, 4]}
     params: {min_alerts: 60}     # GUIDE incidents are small (20-200 alerts), so 3-4 per window
+
+  cptc2019:
+    description: >
+      CPTC 2019 nationals (RIT mirror cptc/cptc4): Suricata alerts of 11 student pen-test teams, each in its own
+      clone of one company network, read from the raw Splunk buckets. Campaign = team. Truth = the team's student
+      desktop addresses (vdi-win .101-.106, vdi-kali .201-.206 in 10.0.254.0/24), read from the data.
+    adapter: cptc2019
+    raw_dir: /data/raw/cptc2019/nationals/extract/ids
+    teams: [t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10]
+    split:                         # disjoint teams: no test campaign appears in dev
+      dev: [cptc19-t0, cptc19-t1]
+      test: [cptc19-t2, cptc19-t3, cptc19-t4, cptc19-t5, cptc19-t6, cptc19-t7, cptc19-t8, cptc19-t9, cptc19-t10]
+    windows: {dev: 1, test: 12, sizes: [2, 3]}
