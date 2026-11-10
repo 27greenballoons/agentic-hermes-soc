@@ -92,7 +92,12 @@ NOROLES_NOTE = ("This run has no address roles: the table shows addresses as src
                 "(attacker / target / infra); ignore any role instructions in your role prompt. ")
 
 
-def card_bodies(window_id: str, work: Path, rounds: int, roles: bool = True) -> dict:
+FORCED_REVISION = ("This run tests the review loop: before any final answer, send the Correlator at least one "
+                   "revision card with your most important feedback, even if the groups look good; the final answer "
+                   "must come from a later lead card. ")
+
+
+def card_bodies(window_id: str, work: Path, rounds: int, roles: bool = True, force_revision: bool = False) -> dict:
     """Card text per stage. roles=False (D_noroles) overrides the role prompts: the Analyst labels signatures only,
     and the Correlator and Lead are told the table has no address roles."""
     files = (f"the annotated cluster table {work}/annotated_table.txt (one line per cluster; never split a cluster), "
@@ -119,6 +124,7 @@ def card_bodies(window_id: str, work: Path, rounds: int, roles: bool = True) -> 
                  f"final answer to {work}/{FINAL} as {{\"groups\":[{{\"group_id\",\"clusters\",\"confidence\","
                  f"\"rationale\"}}],\"background\":[...],\"review_rounds\":N}} with every cluster exactly once in a group "
                  f"or in background; every rationale cites real event_ids. "
+                 + (FORCED_REVISION if force_revision and rounds else "")
                  + (f"You may request up to {rounds} revision round(s): create a correlator card with specific "
                     f"feedback (it writes groups<k>.json, k = round number) and a new lead card that depends on it and "
                     f"reviews that file, then complete this card without writing {FINAL}. The final answer must come "
@@ -128,13 +134,21 @@ def card_bodies(window_id: str, work: Path, rounds: int, roles: bool = True) -> 
     }
 
 
-def plan_window(board: Board, window_id: str, run_dir: Path, cond: dict, cfg: dict, run_name: str) -> dict:
-    alerts = read_window(window_id)
+def source_alerts(window_id: str, src: tuple[str, Path] | None = None) -> list[dict]:
+    """The window's alerts. `src` = (window id in its root, data root) when `window_id` is only a key, as in
+    multi-root learning (`excytin.dev-001`); otherwise the default data root."""
+    return read_window(src[0], data_dir=Path(src[1])) if src else read_window(window_id)
+
+
+def plan_window(board: Board, window_id: str, run_dir: Path, cond: dict, cfg: dict, run_name: str,
+                src: tuple[str, Path] | None = None) -> dict:
+    alerts = source_alerts(window_id, src)
     work = (run_dir / "work" / window_id).resolve()
     work.mkdir(parents=True, exist_ok=True)
     (work / "window.jsonl").write_text("".join(json.dumps(a) + "\n" for a in alerts))
     clusters.prepare(work, alerts, cfg.get("cluster_gap_s", clusters.GAP_S))
-    m, bodies = models_for(cfg, cond), card_bodies(window_id, work, cond.get("rounds", 2), cond.get("roles", True))
+    m, bodies = models_for(cfg, cond), card_bodies(window_id, work, cond.get("rounds", 2), cond.get("roles", True),
+                                                   cond.get("force_revision", False))
     ids, prev = {}, []
     for stage in ("analyst", "correlator", "lead"):
         tid = board.create(f"{window_id}: {stage}", bodies[stage], stage, m[stage],
@@ -276,13 +290,14 @@ def coverage(ans: dict, cl: list[dict]) -> dict:
             "grouped_and_background": len(grouped & bg)}
 
 
-def collect_window(board: Board, window_id: str, run_dir: Path, cond: dict) -> dict:
+def collect_window(board: Board, window_id: str, run_dir: Path, cond: dict,
+                   src: tuple[str, Path] | None = None) -> dict:
     work = run_dir / "work" / window_id
     final = work / FINAL
     if not final.exists():
         raise FileNotFoundError(f"{window_id}: no {FINAL}; the Lead card did not finish")
     ans = json.loads(final.read_text())
-    valid = {a["event_id"] for a in read_window(window_id)}
+    valid = {a["event_id"] for a in source_alerts(window_id, src)}
     cl = json.loads((work / "clusters.json").read_text())
     cover = coverage(ans, cl)
     expanded, crep = clusters.expand(ans.get("groups", []), cl)
@@ -305,16 +320,17 @@ def collect_window(board: Board, window_id: str, run_dir: Path, cond: dict) -> d
     return answer
 
 
-def run_window(window_id: str, run_dir: Path, cond: dict, cfg: dict, home: Path, run_name: str) -> dict:
+def run_window(window_id: str, run_dir: Path, cond: dict, cfg: dict, home: Path, run_name: str,
+               src: tuple[str, Path] | None = None) -> dict:
     """plan -> dispatch -> collect for one window. Spends credit; only called from batch.py --execute."""
     board = Board(home, run_name)
     board.init()
-    plan_window(board, window_id, run_dir, cond, cfg, run_name)
+    plan_window(board, window_id, run_dir, cond, cfg, run_name, src)
     status = wait_window(board, window_id, run_dir, roles=cond.get("roles", True))
     if status != "done":
         snapshot(board, window_id, run_dir)
         raise RuntimeError(f"{window_id}: board ended '{status}' (see {run_dir}/board/{window_id})")
-    return collect_window(board, window_id, run_dir, cond)
+    return collect_window(board, window_id, run_dir, cond, src)
 
 
 def main(argv=None) -> int:

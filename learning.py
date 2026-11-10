@@ -43,8 +43,31 @@ import kanban_runner as kr
 from common import DATA_DIR, HERE, HERMES_PROFILES, apply_models, make_fresh_home, read_window, write_json
 
 CONDITION = "learning"
-def train_dir(repeat: int) -> Path:
-    return HERE / "runs" / f"learning-train-r{repeat}"
+EXT_ROOT = Path("/data/ext_datasets")
+
+
+def train_dir(condition: str, repeat: int) -> Path:
+    return HERE / "runs" / f"{condition}-train-r{repeat}"
+
+
+def training_set(cfg: dict, cond: dict) -> list[tuple[str, tuple[str, Path] | None]]:
+    """Ordered (key, source) pairs to train on. Default: the original dev windows (key = window id, source None).
+    `train_set` adds external roots' dev windows (key `<root>.<window>`; never their test windows), and
+    `passes: N` repeats the whole set N times (keys `<key>.pN`)."""
+    spec = cond.get("train_set")
+    base = []
+    if not spec:
+        base = [(w, None) for w in cfg[cond.get("train_windows", "dev_windows")]]
+    for item in spec or []:
+        if item["root"] == "default":
+            base += [(w, None) for w in cfg["dev_windows"]]
+        else:
+            d = EXT_ROOT / item["root"]
+            base += [(f"{item['root']}.{p.stem}", (p.stem, d)) for p in sorted((d / "windows" / "dev").glob("*.jsonl"))]
+    out = list(base)
+    for n in range(2, cond.get("passes", 1) + 1):
+        out += [(f"{k}.p{n}", src or (k, DATA_DIR)) for k, src in base]
+    return out
 LEARNERS = ("correlator", "lead")  # the roles whose output is scored; the Analyst's labels are not scored directly
 ESSENTIAL_SKILLS = {"hermes-agent"}
 
@@ -111,10 +134,12 @@ def cluster_truth(cl: list[dict], labels: dict) -> dict[str, str]:
     return out
 
 
-def feedback(window_id: str, work: Path, split: str = "dev") -> tuple[str, dict]:
-    """Scored review of the team's final answer, as text for the feedback card plus the data behind it."""
-    ids = hscore.load_jsonl_ids(DATA_DIR / "windows" / split / f"{window_id}.jsonl")
-    labels = json.loads((DATA_DIR / "truth" / split / f"{window_id}.json").read_text())["labels"]
+def feedback(window_id: str, work: Path, split: str = "dev", src: tuple[str, Path] | None = None) -> tuple[str, dict]:
+    """Scored review of the team's final answer, as text for the feedback card plus the data behind it.
+    `window_id` is the run's key; `src` = (window id, data root) when the window comes from another root."""
+    wid, root = (src[0], Path(src[1])) if src else (window_id, DATA_DIR)
+    ids = hscore.load_jsonl_ids(root / "windows" / split / f"{wid}.jsonl")
+    labels = json.loads((root / "truth" / split / f"{wid}.json").read_text())["labels"]
     cl = json.loads((work / "clusters.json").read_text())
     truth = cluster_truth(cl, labels)
     names = {c: chr(ord("A") + i) for i, c in enumerate(sorted({v for v in truth.values() if v != "background"}))}
@@ -161,8 +186,8 @@ def feedback_body(window_id: str, work: Path, review: str, role: str) -> str:
 
 
 def run_feedback(board: kr.Board, window_id: str, work: Path, cfg: dict, cond: dict, run_name: str,
-                 timeout=1200, poll=15) -> dict:
-    review, data = feedback(window_id, work)
+                 src: tuple[str, Path] | None = None, timeout=1200, poll=15) -> dict:
+    review, data = feedback(window_id, work, src=src)
     (work / "feedback.txt").write_text(review + "\n")
     m = kr.models_for(cfg, cond)
     tids = [board.create(f"{window_id}: feedback {r}", feedback_body(window_id, work, review, r), r, m[r],
@@ -194,26 +219,38 @@ def run_feedback(board: kr.Board, window_id: str, work: Path, cfg: dict, cond: d
 
 # --- leak scan ---------------------------------------------------------------------------------------------
 
-def identifiers(split: str, windows: list[str]) -> set[str]:
-    out = set(windows)
-    for w in windows:
-        for a in read_window(w, split):
+def identifiers(pairs: list[tuple[str, Path]], split: str) -> set[str]:
+    """Every window id, event id, host, IP and user of the given (window, data root) pairs."""
+    out = set()
+    for w, root in pairs:
+        out.add(w)
+        for a in read_window(w, split, data_dir=Path(root)):
             out.add(a["event_id"])
             out.update(str(a[f]) for f in ("host", "src_ip", "dst_ip", "user") if a.get(f) not in (None, ""))
     return out
 
 
-def leak_scan(items: dict, cfg: dict) -> dict:
-    """Test-only identifiers are a leak (refuse to freeze). Dev identifiers are reported: the feedback card asks
-    for general lessons, so window-specific content is a finding about how the team learns, not a block."""
-    dev = identifiers("dev", cfg["dev_windows"])
-    test_only = identifiers("test", cfg["test_all"]) - dev
+def test_pairs(cfg: dict) -> list[tuple[str, Path]]:
+    """Every test window anywhere: the original test_all plus every external root's test split."""
+    out = [(w, DATA_DIR) for w in cfg["test_all"]]
+    for d in sorted(EXT_ROOT.glob("*/windows/test")):
+        out += [(p.stem, d.parent.parent) for p in sorted(d.glob("*.jsonl"))]
+    return out
+
+
+def leak_scan(items: dict, cfg: dict, cond: dict | None = None) -> dict:
+    """Identifiers that occur only in test windows (any root) are a leak: refuse to freeze. Identifiers of the
+    training windows are reported: the feedback card asks for general lessons, so window-specific content is a
+    finding about how the team learns, not a block."""
+    train = [(src[0], src[1]) if src else (k, DATA_DIR) for k, src in training_set(cfg, cond or {})]
+    seen = identifiers(sorted(set(train)), "dev")
+    test_only = identifiers(test_pairs(cfg), "test") - seen
     tok = lambda text: set(re.findall(r"[A-Za-z0-9_.:\-]{3,}", text))
     leaks, dev_specific = defaultdict(list), defaultdict(list)
     for k, text in items.items():
         t = tok(text)
         leaks[k] = sorted(t & test_only)
-        dev_specific[k] = sorted(t & dev)
+        dev_specific[k] = sorted(t & seen)
     return {"test_only_hits": {k: v for k, v in leaks.items() if v},
             "dev_identifier_hits": {k: v for k, v in dev_specific.items() if v}}
 
@@ -221,11 +258,13 @@ def leak_scan(items: dict, cfg: dict) -> dict:
 # --- commands ----------------------------------------------------------------------------------------------
 
 def train(a, cfg, cond) -> int:
-    TRAIN_DIR = train_dir(a.repeat)
+    TRAIN_DIR = train_dir(a.condition, a.repeat)
     home = TRAIN_DIR / "home"
-    wins = cfg[cond.get("train_windows", "dev_windows")]
-    todo = [w for w in wins if not (TRAIN_DIR / "usage" / f"{w}.feedback.json").exists()]
-    print(f"learning train: {len(wins)} dev windows in order, {len(wins) - len(todo)} done -> {TRAIN_DIR}")
+    wins = training_set(cfg, cond)
+    todo = [(k, src) for k, src in wins if not (TRAIN_DIR / "usage" / f"{k}.feedback.json").exists()]
+    roots = sorted({str(src[1]) if src else str(DATA_DIR) for _, src in wins})
+    print(f"{a.condition} train: {len(wins)} training windows in order from {len(roots)} root(s), "
+          f"{len(wins) - len(todo)} done -> {TRAIN_DIR}")
     if not a.execute:
         print("dry run: nothing called. Add --execute and --cap-usd.")
         return 0
@@ -233,13 +272,14 @@ def train(a, cfg, cond) -> int:
     if not home.exists():
         make_train_home(home, cfg, cond)
     write_json(TRAIN_DIR / "run.json", {"condition": "hermes-learning-train", "run_id": TRAIN_DIR.name,
-                                        "experiment": CONDITION, "hermes_version": version, "models": cfg["models"],
+                                        "experiment": a.condition, "hermes_version": version,
+                                        "training_set": [[k, list(map(str, src)) if src else None] for k, src in wins], "models": cfg["models"],
                                         "soul_sha256": batch.soul_hashes(home),
                                         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     board = kr.Board(home, TRAIN_DIR.name)
     board.init()
     log = []
-    for w in todo:
+    for w, src in todo:
         spent, complete = batch.run_cost(TRAIN_DIR)
         if not complete:
             print("a window reported no cost; stopping (cap cannot be enforced)")
@@ -250,8 +290,8 @@ def train(a, cfg, cond) -> int:
         t0 = time.time()
         try:
             if not (TRAIN_DIR / "predictions" / f"{w}.json").exists():
-                kr.run_window(w, TRAIN_DIR, cond, cfg, home, TRAIN_DIR.name)
-            d = run_feedback(board, w, TRAIN_DIR / "work" / w, cfg, cond, TRAIN_DIR.name)
+                kr.run_window(w, TRAIN_DIR, cond, cfg, home, TRAIN_DIR.name, src)
+            d = run_feedback(board, w, TRAIN_DIR / "work" / w, cfg, cond, TRAIN_DIR.name, src=src)
         except kr.QuotaExhausted as e:
             print(f"{w}: STOPPED, provider quota: {e}. Re-run to resume.")
             return 5
@@ -266,13 +306,13 @@ def train(a, cfg, cond) -> int:
 
 
 def freeze(a, cfg, cond) -> int:
-    TRAIN_DIR = train_dir(a.repeat)
+    TRAIN_DIR = train_dir(a.condition, a.repeat)
     src = TRAIN_DIR / "home"
-    dst = batch.run_dir_for(CONDITION, a.repeat) / "home"
-    if not (TRAIN_DIR / "usage" / f"{cfg[cond.get('train_windows', 'dev_windows')][-1]}.feedback.json").exists():
+    dst = batch.run_dir_for(a.condition, a.repeat) / "home"
+    if not (TRAIN_DIR / "usage" / f"{training_set(cfg, cond)[-1][0]}.feedback.json").exists():
         raise SystemExit("training is not finished")
     items = learned(src)
-    scan = leak_scan(items, cfg)
+    scan = leak_scan(items, cfg, cond)
     if scan["test_only_hits"]:
         write_json(TRAIN_DIR / "leak_scan.json", scan)
         raise SystemExit(f"leak: test-only identifiers in {list(scan['test_only_hits'])}; see leak_scan.json")
@@ -290,7 +330,7 @@ def freeze(a, cfg, cond) -> int:
 
 
 def check(a, cfg, cond) -> int:
-    home = batch.run_dir_for(CONDITION, a.repeat) / "home"
+    home = batch.run_dir_for(a.condition, a.repeat) / "home"
     frozen = json.loads((home / "FROZEN.json").read_text())
     now = digest(learned(home))
     changed = sorted(k for k in set(now) | set(frozen["learned_sha"]) if now.get(k) != frozen["learned_sha"].get(k))
@@ -302,12 +342,15 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("action", choices=("train", "freeze", "check"))
     ap.add_argument("--config", type=Path, default=HERE / "configs" / "experiments.json")
+    ap.add_argument("--condition", default=CONDITION, help="a learning condition (learning, learning_broad, ...)")
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--execute", action="store_true")
     ap.add_argument("--cap-usd", type=float, default=8.0)
     a = ap.parse_args(argv)
     cfg = json.loads(a.config.read_text())
-    cond = cfg["conditions"][CONDITION]
+    cond = cfg["conditions"][a.condition]
+    if not cond.get("learning"):
+        raise SystemExit(f"{a.condition} is not a learning condition")
     return {"train": train, "freeze": freeze, "check": check}[a.action](a, cfg, cond)
 
 

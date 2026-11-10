@@ -106,6 +106,86 @@ class HeldOut(unittest.TestCase):
                                         .read_text())["dataset"], d)
 
 
+class MultiRoot(unittest.TestCase):
+    def test_training_sets(self):
+        c = CFG["conditions"]
+        base = learning.training_set(CFG, c["learning"])
+        self.assertEqual([k for k, _ in base], CFG["dev_windows"])
+        self.assertTrue(all(src is None for _, src in base))
+        broad = learning.training_set(CFG, c["learning_broad"])
+        roots = {str(src[1]).split("/")[-1] for _, src in broad if src}
+        self.assertEqual(roots, {"cptc2018", "excytin", "ainception"})  # GUIDE and CPTC 2019 never trained on
+        self.assertTrue(all(src[0].startswith("dev-") for _, src in broad if src))  # dev windows only
+        lodo = learning.training_set(CFG, c["learning_lodo_guide"])
+        self.assertFalse(any("guide" in str(src[1]) for _, src in lodo if src))
+        two = learning.training_set(CFG, c["learning_2pass"])
+        self.assertEqual(len(two), 2 * len(CFG["dev_windows"]))
+        self.assertEqual(two[len(CFG["dev_windows"])][0], CFG["dev_windows"][0] + ".p2")
+
+    def test_source_alerts_and_feedback_from_another_root(self):
+        root = Path("/data/ext_datasets/excytin")
+        alerts = kr.source_alerts("excytin.dev-001", ("dev-001", root))
+        self.assertEqual({a["event_id"] for a in alerts}, {a["event_id"] for a in read_window("dev-001", data_dir=root)})
+        run = Path(tempfile.mkdtemp()) / "run"
+        work = run / "work" / "excytin.dev-001"
+        work.mkdir(parents=True)
+        cls = clusters.build_clusters(alerts)
+        write_json(work / "clusters.json", cls)
+        write_json(work / kr.FINAL, {"groups": [{"group_id": "g1", "clusters": [c["id"] for c in cls]}]})
+        write_json(run / "predictions" / "excytin.dev-001.json", {"window_id": "excytin.dev-001", "condition": "t",
+                   "groups": [{"group_id": "g1", "confidence": 0.5, "event_ids": [a["event_id"] for a in alerts]}]})
+        text, data = learning.feedback("excytin.dev-001", work, src=("dev-001", root))
+        self.assertIn("true campaigns", text)
+        shutil.rmtree(run.parent)
+
+    def test_leak_scan_covers_external_test_roots(self):
+        ext_test = read_window("test-001", data_dir=Path("/data/ext_datasets/guide"))[0]["event_id"]
+        r = learning.leak_scan({"x": f"lesson {ext_test}"}, CFG, CFG["conditions"]["learning_broad"])
+        self.assertIn("x", r["test_only_hits"])
+
+    def test_forced_revision_text(self):
+        on = kr.card_bodies("w", Path("/w"), 2, force_revision=True)["lead"]
+        self.assertIn("at least one revision card", on)
+        self.assertNotIn("at least one revision card", kr.card_bodies("w", Path("/w"), 2)["lead"])
+        self.assertNotIn("at least one revision card", kr.card_bodies("w", Path("/w"), 0, force_revision=True)["lead"])
+
+
+class Money(unittest.TestCase):
+    def test_fill_is_priority_first_fit(self):
+        import funding_plan as fp
+        its = [{"name": "S1 a", "tier": "main", "units": [("u", 10)]},
+               {"name": "B1 big", "tier": "backup", "units": [("u", 100)]},
+               {"name": "B2 small", "tier": "backup", "units": [("u1", 5), ("u2", 5)]}]
+        rows, used, rest = fp.fill(its, 1.0, 20)
+        self.assertEqual([r["name"] for r in rows], ["S1 a", "B2 small"])
+        self.assertEqual(used, 20)
+        self.assertEqual([r["name"] for r in rest], ["B1 big"])
+
+    def test_scenarios_never_overspend_and_core_first(self):
+        import funding_plan as fp
+        for rate in (0.25, 0.35, 0.45, 0.55, 0.70, 0.90):
+            sc = fp.scenario(CFG, rate)
+            self.assertLessEqual(sc["used"], fp.BUDGET - fp.FLOOR + 1e-6)
+            self.assertLessEqual(sc["used"] + sc["late_used"], fp.BUDGET + 1e-6)
+            self.assertTrue(fp.core_by_1118(sc), rate)
+
+    def test_ledger_and_k(self):
+        import spend
+        d = Path(tempfile.mkdtemp())
+        write_json(d / "a" / "usage" / "w1.board.json", {"cost_usd": 1.5})
+        write_json(d / "a" / "usage" / "w1.feedback.json", {"cost_usd": 0.5})
+        write_json(d / "b" / "usage" / "w1.board.json", {"cost_usd": None})
+        led = spend.ledger(d)
+        self.assertEqual(led["a"], 2.0)
+        self.assertNotEqual(led["b"], led["b"])  # NaN: cost unknown
+        self.assertAlmostEqual(spend.k_factor({"balance": 500, "estimated": 3}, 480, 23), 1.0)
+        self.assertIsNone(spend.k_factor({"balance": 500, "estimated": 3}, 500, 3.2))
+        self.assertTrue(spend.may_start(10, 100, False))
+        self.assertFalse(spend.may_start(50, 100, False))  # 70 > 100 - 40
+        self.assertTrue(spend.may_start(50, 100, True))
+        shutil.rmtree(d)
+
+
 class Quota(unittest.TestCase):
     def test_quota_refused(self):
         rl = {"outcome": "rate_limited"}

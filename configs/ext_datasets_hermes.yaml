@@ -47,3 +47,76 @@ datasets:
       dev: [cptc19-t0, cptc19-t1]
       test: [cptc19-t2, cptc19-t3, cptc19-t4, cptc19-t5, cptc19-t6, cptc19-t7, cptc19-t8, cptc19-t9, cptc19-t10]
     windows: {dev: 1, test: 12, sizes: [2, 3]}
+
+  guide_t0:
+    description: >
+      Microsoft GUIDE, tenant 0 (backup B1: more never-seen organisations). Same rules as `guide`: campaign = one
+      TruePositive incident (20-200 alerts), background = the tenant's BenignPositive / FalsePositive alerts, dev and
+      test incidents split by start date.
+    adapter: guide
+    raw_dir: /data/raw/guide/extract
+    files: [GUIDE_Train.csv, GUIDE_Test.csv]
+    org: 0
+    min_alerts: 20
+    max_alerts: 200
+    dev_before: "2024-06-05"
+    test_from: "2024-06-08"
+    n_dev: 6
+    n_test: 30
+    seed: 20261110
+    split: {dev: [], test: []}
+    windows: {dev: 1, test: 12, sizes: [3, 4]}
+    params: {min_alerts: 60}
+
+  guide_t66:
+    description: >
+      Microsoft GUIDE, tenant 66 (backup B1: more never-seen organisations). Same rules as `guide`: campaign = one
+      TruePositive incident (20-200 alerts), background = the tenant's BenignPositive / FalsePositive alerts, dev and
+      test incidents split by start date.
+    adapter: guide
+    raw_dir: /data/raw/guide/extract
+    files: [GUIDE_Train.csv, GUIDE_Test.csv]
+    org: 66
+    min_alerts: 20
+    max_alerts: 200
+    dev_before: "2024-06-05"
+    test_from: "2024-06-08"
+    n_dev: 6
+    n_test: 30
+    seed: 20261110
+    split: {dev: [], test: []}
+    windows: {dev: 1, test: 12, sizes: [3, 4]}
+    params: {min_alerts: 60}
+
+  guide_t24:
+    description: >
+      Microsoft GUIDE, tenant 24 (backup B1: more never-seen organisations). Same rules as `guide`: campaign = one
+      TruePositive incident (20-200 alerts), background = the tenant's BenignPositive / FalsePositive alerts, dev and
+      test incidents split by start date.
+    adapter: guide
+    raw_dir: /data/raw/guide/extract
+    files: [GUIDE_Train.csv, GUIDE_Test.csv]
+    org: 24
+    min_alerts: 20
+    max_alerts: 200
+    dev_before: "2024-06-05"
+    test_from: "2024-06-08"
+    n_dev: 6
+    n_test: 30
+    seed: 20261110
+    split: {dev: [], test: []}
+    windows: {dev: 1, test: 12, sizes: [3, 4]}
+    params: {min_alerts: 60}
+
+  cptc2019r:
+    description: >
+      CPTC 2019 regionals (cptc4/mirrors/regionals): 46 student teams in six regional events, same network clone
+      and address plan as nationals (checked per region from the data). Backup B3: more never-seen teams.
+      Campaign = team; truth as cptc2019.
+    adapter: cptc2019
+    raw_dir: /data/raw/cptc2019/regionals/extract/ids
+    teams: [central-t0, central-t1, central-t2, central-t3, central-t4, central-t5, central-t6, central-t7, international-t0, international-t1, international-t2, newengland-t0, newengland-t1, newengland-t2, newengland-t3, newengland-t4, newengland-t5, newengland-t6, northeastern-t0, northeastern-t1, northeastern-t2, northeastern-t3, northeastern-t4, northeastern-t5, northeastern-t6, northeastern-t7, northeastern-t8, northeastern-t9, southeastern-t0, southeastern-t1, southeastern-t2, southeastern-t3, southeastern-t4, southeastern-t5, southeastern-t6, southeastern-t7, southeastern-t8, western-t0, western-t1, western-t2, western-t3, western-t4, western-t5, western-t6, western-t7, western-t8, western-t9]
+    split:
+      dev: [cptc19-western-t0, cptc19-western-t1, cptc19-western-t2]
+      test: [cptc19-central-t0, cptc19-central-t1, cptc19-central-t2, cptc19-central-t3, cptc19-central-t4, cptc19-central-t5, cptc19-central-t6, cptc19-central-t7, cptc19-international-t0, cptc19-international-t1, cptc19-international-t2, cptc19-newengland-t0, cptc19-newengland-t1, cptc19-newengland-t2, cptc19-newengland-t3, cptc19-newengland-t4, cptc19-newengland-t5, cptc19-newengland-t6, cptc19-northeastern-t0, cptc19-northeastern-t1, cptc19-northeastern-t2, cptc19-northeastern-t3, cptc19-northeastern-t4, cptc19-northeastern-t5, cptc19-northeastern-t6, cptc19-northeastern-t7, cptc19-northeastern-t8, cptc19-northeastern-t9, cptc19-southeastern-t0, cptc19-southeastern-t1, cptc19-southeastern-t2, cptc19-southeastern-t3, cptc19-southeastern-t4, cptc19-southeastern-t5, cptc19-southeastern-t6, cptc19-southeastern-t7, cptc19-southeastern-t8, cptc19-western-t3, cptc19-western-t4, cptc19-western-t5, cptc19-western-t6, cptc19-western-t7, cptc19-western-t8, cptc19-western-t9]
+    windows: {dev: 1, test: 24, sizes: [2, 3]}

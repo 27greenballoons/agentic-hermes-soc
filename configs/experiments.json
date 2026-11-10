@@ -169,6 +169,239 @@
    "learning": true,
    "train_windows": "dev_windows",
    "purpose": "H5: the same team after a training pass over the 10 dev windows with memory and skills on and an analyst's scored feedback after each window (learning.py train), frozen (learning.py freeze), then run on all 50 test windows with no feedback. Compared with H1_main on the same windows, by dev/test overlap stratum (compare.py --by-overlap)"
+  },
+  "learning_broad": {
+   "mode": "kanban",
+   "windows": "test_all",
+   "rounds": 2,
+   "learning": true,
+   "train_set": [
+    {
+     "root": "default"
+    },
+    {
+     "root": "cptc2018"
+    },
+    {
+     "root": "excytin"
+    },
+    {
+     "root": "ainception"
+    }
+   ],
+   "eval_roots": [
+    "cptc2018",
+    "excytin",
+    "ainception",
+    "guide",
+    "guide_t0",
+    "guide_t66",
+    "guide_t24",
+    "cptc2019",
+    "cptc2019r"
+   ],
+   "purpose": "Backup B2: learning arm trained on more varied data (original dev + the dev windows of CPTC 2018, ExCyTIn, AInception). The GUIDE and CPTC 2019 families are never trained on, so they test transfer to unseen families; compared with `learning` (original dev only)."
+  },
+  "learning_lodo_cptc2018": {
+   "mode": "kanban",
+   "windows": "test_all",
+   "rounds": 2,
+   "learning": true,
+   "train_set": [
+    {
+     "root": "default"
+    },
+    {
+     "root": "excytin"
+    },
+    {
+     "root": "ainception"
+    },
+    {
+     "root": "guide"
+    },
+    {
+     "root": "guide_t0"
+    },
+    {
+     "root": "cptc2019"
+    },
+    {
+     "root": "cptc2019r"
+    }
+   ],
+   "eval_roots": [
+    "cptc2018"
+   ],
+   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the cptc2018 family"
+  },
+  "learning_lodo_excytin": {
+   "mode": "kanban",
+   "windows": "test_all",
+   "rounds": 2,
+   "learning": true,
+   "train_set": [
+    {
+     "root": "default"
+    },
+    {
+     "root": "cptc2018"
+    },
+    {
+     "root": "ainception"
+    },
+    {
+     "root": "guide"
+    },
+    {
+     "root": "guide_t0"
+    },
+    {
+     "root": "cptc2019"
+    },
+    {
+     "root": "cptc2019r"
+    }
+   ],
+   "eval_roots": [
+    "excytin"
+   ],
+   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the excytin family"
+  },
+  "learning_lodo_ainception": {
+   "mode": "kanban",
+   "windows": "test_all",
+   "rounds": 2,
+   "learning": true,
+   "train_set": [
+    {
+     "root": "default"
+    },
+    {
+     "root": "cptc2018"
+    },
+    {
+     "root": "excytin"
+    },
+    {
+     "root": "guide"
+    },
+    {
+     "root": "guide_t0"
+    },
+    {
+     "root": "cptc2019"
+    },
+    {
+     "root": "cptc2019r"
+    }
+   ],
+   "eval_roots": [
+    "ainception"
+   ],
+   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the ainception family"
+  },
+  "learning_lodo_guide": {
+   "mode": "kanban",
+   "windows": "test_all",
+   "rounds": 2,
+   "learning": true,
+   "train_set": [
+    {
+     "root": "default"
+    },
+    {
+     "root": "cptc2018"
+    },
+    {
+     "root": "excytin"
+    },
+    {
+     "root": "ainception"
+    },
+    {
+     "root": "cptc2019"
+    },
+    {
+     "root": "cptc2019r"
+    }
+   ],
+   "eval_roots": [
+    "guide",
+    "guide_t0",
+    "guide_t66",
+    "guide_t24"
+   ],
+   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the guide family"
+  },
+  "learning_lodo_cptc2019": {
+   "mode": "kanban",
+   "windows": "test_all",
+   "rounds": 2,
+   "learning": true,
+   "train_set": [
+    {
+     "root": "default"
+    },
+    {
+     "root": "cptc2018"
+    },
+    {
+     "root": "excytin"
+    },
+    {
+     "root": "ainception"
+    },
+    {
+     "root": "guide"
+    },
+    {
+     "root": "guide_t0"
+    }
+   ],
+   "eval_roots": [
+    "cptc2019",
+    "cptc2019r"
+   ],
+   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the cptc2019 family"
+  },
+  "learning_2pass": {
+   "mode": "kanban",
+   "windows": "test_all",
+   "rounds": 2,
+   "learning": true,
+   "passes": 2,
+   "purpose": "Backup B8: the learning arm trained twice over the original dev windows before freezing: does more experience keep helping or overfit?"
+  },
+  "D_forcedrev": {
+   "mode": "kanban",
+   "windows": "test_windows",
+   "rounds": 2,
+   "force_revision": true,
+   "purpose": "Backup B5: mechanism check for the review loop. Same as H1_main, but while rounds remain the Lead must send at least one revision card before the final answer (generic instruction, no data knowledge)"
+  },
+  "D_rounds1": {
+   "mode": "kanban",
+   "windows": "test_windows",
+   "rounds": 1,
+   "purpose": "Backup B5: review rounds 1 (H1_main uses 2)"
+  },
+  "D_rounds3": {
+   "mode": "kanban",
+   "windows": "test_windows",
+   "rounds": 3,
+   "purpose": "Backup B5: review rounds 3 (H1_main uses 2)"
+  },
+  "D_cheap": {
+   "mode": "kanban",
+   "windows": "test_windows",
+   "rounds": 2,
+   "models_override": {
+    "lead": "google/gemini-3.1-flash-lite",
+    "analyst": "google/gemini-3.1-flash-lite",
+    "correlator": "google/gemini-3.1-flash-lite"
+   },
+   "purpose": "Backup B7: the cheapest model (Gemini 3.1 Flash Lite) in every role: bottom of the cost/quality curve"
   }
  },
  "test_all": [

@@ -131,4 +131,4 @@ def load(dcfg: dict) -> Source:
     notes = [f"tenant {org}: {len(rows)} evidence rows, {len(al)} alerts, {len(tp)} TruePositive incidents with "
              f"{lo}-{hi} alerts; picked dev {len(pick['dev'])} / test {len(pick['test'])}; background alerts {len(bg)}",
              f"placeholder ids treated as empty: {sorted(ph)}"]
-    return Source(dataset="guide", scenarios=scen, notes=notes)
+    return Source(dataset=dcfg.get("dataset_name", "guide"), scenarios=scen, notes=notes)
