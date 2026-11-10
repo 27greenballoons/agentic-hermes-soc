@@ -7,11 +7,19 @@ Safety defaults: nothing is called unless --execute is given. The run stops when
 usage files reaches --cap-usd, or when a completed window reports no cost at all (cost cannot be capped
 blind), or after --max-failures failed windows. Re-running the same command resumes: windows that already
 have a prediction are skipped. Each run (condition + repeat) gets its own fresh Hermes home.
+
+Held-out external datasets (never used for prompts or training): --data-root <name> reads
+/data/ext_datasets/<name> (or a path), runs every test window of that root unless --windows is given, and writes
+to runs/<condition>-<name>-r<repeat>. A learning run on an external root starts from a copy of the frozen home of
+runs/learning-r<repeat>, so it uses exactly what was learned on the original dev windows.
+
+    python batch.py H1_main --data-root cptc2018 --repeat 1 --execute --cap-usd 4
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import time
@@ -24,8 +32,23 @@ from hscore import read_usage
 from team import run_team
 
 
-def run_dir_for(condition: str, repeat: int) -> Path:
-    return HERE / "runs" / f"{condition}-r{repeat}"
+EXT_ROOT = Path("/data/ext_datasets")
+
+
+def resolve_root(name: str) -> Path:
+    p = Path(name)
+    return (p if p.is_absolute() else EXT_ROOT / name).resolve()
+
+
+def run_dir_for(condition: str, repeat: int, dataset: str | None = None) -> Path:
+    return HERE / "runs" / (f"{condition}-{dataset}-r{repeat}" if dataset else f"{condition}-r{repeat}")
+
+
+def reexec_with_root(root: Path) -> None:
+    """DATA_DIR is fixed at import (common.py), so a different data root needs a fresh interpreter."""
+    if Path(os.environ.get("HERMES_DATA_DIR", "/data/asoc/data")).resolve() != root:
+        os.execve(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+                  {**os.environ, "HERMES_DATA_DIR": str(root)})
 
 
 def run_cost(run_dir: Path) -> tuple[float, bool]:
@@ -70,14 +93,28 @@ def main(argv=None) -> int:
     ap.add_argument("--cap-usd", type=float, default=2.0)
     ap.add_argument("--max-failures", type=int, default=2)
     ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--data-root", help="external dataset name under /data/ext_datasets, or a path (test split)")
     a = ap.parse_args(argv)
+    dataset = None
+    if a.data_root:
+        root = resolve_root(a.data_root)
+        if not (root / "windows" / "test").is_dir():
+            raise SystemExit(f"{root} has no windows/test")
+        if argv is None:
+            reexec_with_root(root)
+        dataset = json.loads((root / "windows" / "manifest.json").read_text()).get("dataset") or root.name
 
     cfg = json.loads(a.config.read_text())
     if a.condition not in cfg["conditions"]:
         raise SystemExit(f"unknown condition {a.condition}; choose from {list(cfg['conditions'])}")
     cond = cfg["conditions"][a.condition]
-    wins = a.windows.split(",") if a.windows else cfg[cond["windows"]]
-    out = run_dir_for(a.condition, a.repeat)
+    if a.windows:
+        wins = a.windows.split(",")
+    elif dataset:
+        wins = sorted(p.stem for p in (root / "windows" / "test").glob("*.jsonl"))
+    else:
+        wins = cfg[cond["windows"]]
+    out = run_dir_for(a.condition, a.repeat, dataset)
     todo = [w for w in wins if not (out / "predictions" / f"{w}.json").exists()]
     print(f"{a.condition} repeat {a.repeat}: mode {cond['mode']}, {len(wins)} windows, "
           f"{len(wins) - len(todo)} done, {len(todo)} to run -> {out}")
@@ -87,6 +124,9 @@ def main(argv=None) -> int:
         return 0
 
     home = out / "home"
+    frozen_src = run_dir_for(a.condition, a.repeat) / "home"
+    if cond.get("learning") and dataset and not home.exists() and (frozen_src / "FROZEN.json").exists():
+        shutil.copytree(frozen_src, home, symlinks=True, ignore=shutil.ignore_patterns("kanban*", "sessions", "logs"))
     if cond.get("learning") and not (home / "FROZEN.json").exists():
         raise SystemExit("learning runs only from a frozen home: run learning.py train, then learning.py freeze")
     if not home.exists():
@@ -95,6 +135,8 @@ def main(argv=None) -> int:
     caller = HermesCaller(home=home, timeout=a.timeout)
     write_json(out / "run.json", {"condition": f"hermes-{cond['mode']}", "run_id": out.name,
                                   "experiment": a.condition, "repeat": a.repeat, "hermes_version": version,
+                                  "split": "test" if dataset else None, "dataset": dataset,
+                                  "data_root": str(root) if dataset else None,
                                   "models": cfg["models"], "soul_sha256": soul_hashes(home),
                                   "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     failures, log = 0, out / "failures.log"

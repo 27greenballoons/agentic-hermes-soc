@@ -1,0 +1,36 @@
+# Held-out external datasets built by this repo's adapters (ext_adapters/), with ACE's window builder.
+# Same shape as /data/asoc/configs/ext_datasets.yaml; these roots are test-only for Hermes: never used for
+# prompts, training or tuning. Build: /data/asoc/venv/bin/python -I ext_build.py build <name>
+
+dedupe:
+  gap_s: 60                        # ACE's rule (D3)
+
+windows:                           # ACE's step-2 window parameters
+  min_alerts: 100
+  max_alerts: 500
+  background_frac: 0.3
+  overlap_frac: 0.5
+  margin_s: 1800
+  base_ts: "2025-03-03T08:00:00Z"
+  seed: 20261110
+
+datasets:
+  guide:
+    description: >
+      Microsoft GUIDE (2024): Defender XDR alerts of one tenant (org 8). Campaign = one TruePositive incident
+      (Defender's correlation, analyst-graded). Background = the tenant's BenignPositive / FalsePositive alerts.
+      Dev and test incidents split by start date.
+    adapter: guide
+    raw_dir: /data/raw/guide/extract
+    files: [GUIDE_Train.csv, GUIDE_Test.csv]
+    org: 8
+    min_alerts: 20
+    max_alerts: 200
+    dev_before: "2024-06-05"
+    test_from: "2024-06-08"
+    n_dev: 8
+    n_test: 30
+    seed: 20261110
+    split: {dev: [], test: []}     # filled by the adapter from the date split
+    windows: {dev: 2, test: 12, sizes: [3, 4]}
+    params: {min_alerts: 60}     # GUIDE incidents are small (20-200 alerts), so 3-4 per window

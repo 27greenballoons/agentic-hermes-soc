@@ -8,6 +8,7 @@ import argparse
 import csv
 import json
 import sys
+from pathlib import Path
 
 import hscore
 from common import HERE
@@ -26,8 +27,9 @@ def main(argv=None) -> int:
             continue
         info = json.loads((rd / "run.json").read_text()) if (rd / "run.json").exists() else {}
         split = a.split or info.get("split") or "dev"
+        root = Path(info["data_root"]) if info.get("data_root") else hscore.DATA_DIR
         try:
-            r = hscore.score_run(rd, split)
+            r = hscore.score_run(rd, split, root)
         except (OSError, ValueError, KeyError) as e:
             print(f"skip {rd.name}: {e}")
             continue
