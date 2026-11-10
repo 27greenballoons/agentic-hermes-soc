@@ -172,7 +172,9 @@ class StateMachine(unittest.TestCase):
         self.assertEqual(self.started, [])                       # before 17:35: nothing
         self.t[0] = ap.STAGE0_AT
         self.rc["0"] = 5                                          # quota: retry later
+        ap_n, ap.n_stage0_done = ap.n_stage0_done, lambda: 3
         ap.step(st, procs); ap.step(st, procs)
+        ap.n_stage0_done = ap_n
         self.assertEqual(st["phase"], "stage0")
         self.assertIn("retry_stage0_at", st)
         self.t[0] = ap.STAGE0_AT + dt.timedelta(minutes=31)
@@ -194,6 +196,17 @@ class StateMachine(unittest.TestCase):
         self.t[0] = dt.datetime(2026, 11, 12, 12, 0, tzinfo=dt.timezone.utc)
         ap.step(st, procs)
         self.assertEqual(sorted(st["running"]), ["1", "2"])        # both lanes start their first core stage
+
+    def test_stage0_quota_with_enough_windows_reports(self):
+        ap_n, ap.n_stage0_done = ap.n_stage0_done, lambda: 9
+        try:
+            st, procs = ap.load_state(), {}
+            self.t[0] = ap.STAGE0_AT
+            self.rc["0"] = 5
+            ap.step(st, procs); ap.step(st, procs)
+            self.assertEqual(st["phase"], "purchase")  # 9/10 done when the allowance ran out: report, no day lost
+        finally:
+            ap.n_stage0_done = ap_n
 
     def test_bad_stage0_holds(self):
         ap.stage0_report = lambda: {"windows": 4, "spent": 1.0, "cost_complete": True, "rate": 0.25,

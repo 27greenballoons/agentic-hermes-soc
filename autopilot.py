@@ -152,6 +152,10 @@ def stage_windows(stage: str) -> float:
     return sum(w for lab, w in it["units"] if units is None or lab in units)
 
 
+def n_stage0_done(run_dir: Path = HERE / "runs" / "pilot_dev-r3") -> int:
+    return len(list((run_dir / "predictions").glob("*.json")))
+
+
 def stage_high(stage: str, rate: float) -> float:
     """High estimate of one stage: its windows x rate x 1.25, the same margin the per-command caps use."""
     return stage_windows(stage) * rate * 1.25
@@ -275,10 +279,12 @@ def step(st: dict, procs: dict) -> bool:
                 return True
             del procs["0"]
             st["running"].pop("0", None)
-            if rc == 5:
+            if rc == 5 and n_stage0_done() < 8:
                 st["retry_stage0_at"] = (t + dt.timedelta(minutes=30)).isoformat()
                 log("stage 0 hit the usage window; retrying in 30 minutes")
                 return True
+            if rc == 5:
+                log(f"stage 0 hit the usage window after {n_stage0_done()}/10 windows: enough for the gate, reporting")
             rep = stage0_report()
             st["stage0"] = rep
             st["rate"] = rep["rate"]
