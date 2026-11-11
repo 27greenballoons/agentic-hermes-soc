@@ -17,9 +17,16 @@ feedback card asks for lessons that would hold on a different network; it never 
 encodes knowledge about a dataset: what the team saves is its own.
 
 Controls: the training home starts with no bundled skills (`.no-bundled-skills`, so every skill in it was written
-by the team), the memory and skill nudges and the curator are off (writes happen only on feedback cards, in the
+by the team), the memory and skill nudges and the curator are off (writes happen only on feedback turns, in the
 open), and the test home has the memory tool removed. A leak scan refuses to freeze if a memory or skill contains
 an identifier that occurs only in test windows (event id, window id, host, IP, user).
+
+Where the feedback runs: a window's work runs on the kanban board as in every condition, but its feedback turns do
+not. Kanban workers are `hermes chat -q` single-query sessions, and Hermes hides `skill_manage` there, so a feedback
+card could save memory but never a skill. Each feedback turn is a Hermes API-server session instead (api_gateway.py:
+a gateway for the training home only, on 127.0.0.1, up only for that window's feedback), with files, memory and
+skills. Every turn records from its own session whether skill_manage was offered and which tools it called
+(work/<window>/feedback_<role>.json); training stops if skill_manage was not offered.
 """
 from __future__ import annotations
 
@@ -37,6 +44,7 @@ from pathlib import Path
 
 import yaml
 
+import api_gateway as ag
 import batch
 import hscore
 import kanban_runner as kr
@@ -96,6 +104,7 @@ def set_learning(home: Path, on: bool) -> None:
             tools.remove("memory")
         path.write_text(yaml.safe_dump(cfg, sort_keys=False))
         (home / "profiles" / p / ".no-bundled-skills").touch()
+    ag.configure(home) if on else ag.unconfigure(home)
 
 
 def make_train_home(home: Path, cfg: dict, cond: dict) -> None:
@@ -181,39 +190,47 @@ def feedback_body(window_id: str, work: Path, review: str, role: str) -> str:
             f"the memory tool, or as a skill if it is a reusable procedure. Save only lessons that would hold on a "
             f"different network with different hosts, addresses, rules and campaigns: no window ids, event ids, cluster "
             f"ids, hostnames, IP addresses or user names. Merge with and correct what you already saved rather than "
-            f"appending; keep memory short. If nothing general follows from this window, save nothing. Then call "
-            f"kanban_complete with a one-line summary of what you saved.")
+            f"appending; keep memory short. If nothing general follows from this window, save nothing. Then reply "
+            f"with a one-line summary of what you saved.")
 
 
-def run_feedback(board: kr.Board, window_id: str, work: Path, cfg: dict, cond: dict, run_name: str,
-                 src: tuple[str, Path] | None = None, timeout=1200, poll=15) -> dict:
+def run_feedback(home: Path, window_id: str, work: Path, run_name: str, src: tuple[str, Path] | None = None,
+                 timeout=1200, gateway=ag.Gateway) -> dict:
+    """The feedback turns of one window, one per learner, in parallel, each in its own API-server session (see the
+    module docstring for why not on the board). Writes feedback_<role>.json and the window's feedback usage file."""
+    from concurrent.futures import ThreadPoolExecutor
     review, data = feedback(window_id, work, src=src)
     (work / "feedback.txt").write_text(review + "\n")
-    m = kr.models_for(cfg, cond)
-    tids = [board.create(f"{window_id}: feedback {r}", feedback_body(window_id, work, review, r), r, m[r],
-                         f"{run_name}:{window_id}:feedback:{r}", workspace=work) for r in LEARNERS]
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        board.cli("dispatch", "--max", "2", check=False)
-        st = {t["id"]: t.get("status") for t in board.tasks() if t["id"] in tids}
-        if all(s in kr.TERMINAL for s in st.values()):
-            break
-        if any(s in kr.STOPPED for s in st.values()):
-            raise RuntimeError(f"{window_id}: a feedback card stopped: {st}")
-        for t in tids:
-            if st.get(t) not in kr.TERMINAL and kr.quota_refused(board.runs(t)):
-                raise kr.QuotaExhausted(f"{window_id}: feedback card {t} refused twice for quota")
-        time.sleep(poll)
-    else:
-        raise RuntimeError(f"{window_id}: feedback cards timed out")
-    cost, missing = 0.0, False
-    for t in tids:
-        c = kr.runs_cost(board.home, board.runs(t))
-        if c is None:
+    run_dir = work.parent.parent
+    with gateway(home, run_dir / "gateway.log", cwd=work) as gw:
+        with ThreadPoolExecutor(len(LEARNERS)) as ex:
+            futs = {r: ex.submit(gw.turn, r, feedback_body(window_id, work, review, r),
+                                 f"{run_name}:{window_id}:feedback:{r}", timeout) for r in LEARNERS}
+            turns = {r: f.result() for r, f in futs.items()}
+    cost, missing, quota, no_skill = 0.0, False, [], []
+    for r, t in turns.items():
+        c = kr.session_cost(home, r, t["session_id"])
+        info = ag.session_info(home, r, t["session_id"])
+        t.update(cost_usd=c, **info)
+        write_json(work / f"feedback_{r}.json", t)
+        if not c and ag.QUOTA_TEXT.search(t.get("reply") or ""):
+            quota.append(r)  # refused before anything was billed: $0
+        elif c is None:
             missing = True
         else:
             cost += c
-    write_json(work.parent.parent / "usage" / f"{window_id}.feedback.json", {"cost_usd": None if missing else cost})
+        if not info.get("skill_manage_offered"):
+            no_skill.append(r)
+    if quota:  # a refusal for reply: no .feedback.json, so a re-run repeats this feedback; what the other role
+        # spent still counts toward the cap, under a name the resume check ignores
+        write_json(run_dir / "usage" / f"{window_id}.feedback-refused-{int(time.time())}.json",
+                   {"cost_usd": None if missing else cost})
+        raise kr.QuotaExhausted(f"{window_id}: feedback turn refused for quota ({', '.join(quota)})")
+    write_json(run_dir / "usage" / f"{window_id}.feedback.json", {"cost_usd": None if missing else cost})
+    if no_skill:
+        raise RuntimeError(f"{window_id}: skill_manage was not offered to {no_skill} in the feedback session; "
+                           f"training cannot write skills (see work/{window_id}/feedback_*.json)")
+    data["feedback_tools"] = {r: t.get("tools_called") for r, t in turns.items()}
     return data
 
 
@@ -276,8 +293,6 @@ def train(a, cfg, cond) -> int:
                                         "training_set": [[k, list(map(str, src)) if src else None] for k, src in wins], "models": cfg["models"],
                                         "soul_sha256": batch.soul_hashes(home),
                                         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
-    board = kr.Board(home, TRAIN_DIR.name)
-    board.init()
     log = []
     for w, src in todo:
         spent, complete = batch.run_cost(TRAIN_DIR)
@@ -291,7 +306,7 @@ def train(a, cfg, cond) -> int:
         try:
             if not (TRAIN_DIR / "predictions" / f"{w}.json").exists():
                 kr.run_window(w, TRAIN_DIR, cond, cfg, home, TRAIN_DIR.name, src)
-            d = run_feedback(board, w, TRAIN_DIR / "work" / w, cfg, cond, TRAIN_DIR.name, src=src)
+            d = run_feedback(home, w, TRAIN_DIR / "work" / w, TRAIN_DIR.name, src=src)
         except kr.QuotaExhausted as e:
             print(f"{w}: STOPPED, provider quota: {e}. Re-run to resume.")
             return 5
@@ -323,14 +338,21 @@ def freeze(a, cfg, cond) -> int:
         raise SystemExit(f"{dst} was frozen from different learning; remove it on purpose to re-freeze")
     if dst.exists():
         raise SystemExit(f"{dst} exists without FROZEN.json; remove it on purpose to re-freeze")
-    shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns("kanban*", "sessions", "logs"))
+    # the feedback gateway's runtime files (socket, locks, keys, its stored feedback conversations) stay behind
+    shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(
+        "kanban*", "sessions", "logs", ".env", "gateway*", "*.sock", "response_store.db", "runs_idempotency.db"))
     set_learning(dst, on=False)
     frozen = {"frozen_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "from": str(src),
-              "learned_sha": digest(items), "leak_scan": scan, "soul_sha256": batch.soul_hashes(dst)}
+              "learned_sha": digest(items), "leak_scan": scan, "soul_sha256": batch.soul_hashes(dst),
+              "n_skills": sum("/skills/" in k for k in items), "n_memories": sum("/memories/" in k for k in items)}
     write_json(dst / "FROZEN.json", frozen)
     (TRAIN_DIR / "learned_snapshot.md").write_text(
         "".join(f"## {k}\n\n{v}\n\n" for k, v in items.items()) or "(nothing learned)\n")
-    print(f"frozen -> {dst}: {len(items)} learned items; dev identifiers in {len(scan['dev_identifier_hits'])} of them")
+    print(f"frozen -> {dst}: {frozen['n_skills']} skills, {frozen['n_memories']} memory files; dev identifiers in "
+          f"{len(scan['dev_identifier_hits'])} of them")
+    if not frozen["n_skills"]:
+        print("note: the team wrote no skills, so this H5 run tests memory only (skill_manage was offered in "
+              "training; see work/*/feedback_*.json for what each turn did)")
     return 0
 
 

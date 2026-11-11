@@ -14,6 +14,9 @@ import learning
 from common import HERE, make_fresh_home, read_window, write_json
 
 CFG = json.loads((HERE / "configs" / "experiments.json").read_text())
+# the skills section Hermes puts in a single-query (`chat -q`) session prompt (agent/oneshot_footprint.py)
+ONESHOT_PROMPT = ("## Skills\nScan the skills below ... and do not create or edit skills: this is a one-shot run "
+                  "with no later session to reuse them.\n")
 
 
 def cl(cid, start, src, sigs):
@@ -264,6 +267,162 @@ class Learning(unittest.TestCase):
         self.assertIn("different network", body)
         for leak in (ks[0] + " ", a[0]["event_id"]):  # the review names no cluster or event ids
             self.assertNotIn(leak, text)
+        self.assertNotIn("kanban_complete", body)  # feedback turns run in API-server sessions, not on the board
+
+
+class FeedbackGateway(unittest.TestCase):
+    """Feedback turns run in Hermes API-server sessions, where skill_manage exists (kanban -q workers hide it)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def state_db(self, home, profile, sessions):
+        """sessions: {sid: (system_prompt, cost, [tool names])}"""
+        import sqlite3
+        db = home / "profiles" / profile / "state.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(db)
+        con.execute("create table if not exists sessions (id text, source text, system_prompt text)")
+        con.execute("create table if not exists messages (session_id text, tool_calls text)")
+        con.execute("create table if not exists session_model_usage (session_id text, estimated_cost_usd real, "
+                    "actual_cost_usd real)")
+        for sid, (prompt, cost, tools) in sessions.items():
+            con.execute("insert into sessions values (?, 'api_server', ?)", (sid, prompt))
+            if cost is not None:
+                con.execute("insert into session_model_usage values (?, ?, 0)", (sid, cost))
+            for t in tools:
+                con.execute("insert into messages values (?, ?)", (sid, json.dumps([{"function": {"name": t}}])))
+        con.commit()
+        con.close()
+
+    @unittest.skipUnless(shutil.which("hermes"), "hermes not installed")
+    def test_config_and_keys(self):
+        import api_gateway as ag
+        home = make_fresh_home(self.tmp / "home")
+        learning.set_learning(home, on=True)
+        self.assertFalse(yaml.safe_load((home / "config.yaml").read_text())["kanban"]["dispatch_in_gateway"])
+        for p in ("lead", "analyst", "correlator"):
+            c = yaml.safe_load((home / "profiles" / p / "config.yaml").read_text())
+            self.assertEqual(c["platform_toolsets"]["api_server"], ["file", "memory", "skills"])
+        (home / "profiles" / "lead" / ".env").write_text("OTHER=1\n")
+        keys = ag.write_keys(home, 12345)
+        self.assertEqual(len({*keys.values()}), 3)
+        env = (home / ".env").read_text()
+        self.assertIn("API_SERVER_HOST=127.0.0.1", env)
+        self.assertIn("API_SERVER_PORT=12345", env)
+        self.assertEqual((home / ".env").stat().st_mode & 0o777, 0o600)
+        self.assertIn(f"API_SERVER_KEY={keys['lead']}", (home / "profiles" / "lead" / ".env").read_text())
+        ag.remove_keys(home)
+        self.assertFalse((home / ".env").exists())
+        self.assertEqual((home / "profiles" / "lead" / ".env").read_text(), "OTHER=1\n")
+        learning.set_learning(home, on=False)
+        c = yaml.safe_load((home / "profiles" / "lead" / "config.yaml").read_text())
+        self.assertNotIn("api_server", c["platform_toolsets"])
+
+    def test_parse_response_and_session_info(self):
+        import api_gateway as ag
+        text, tools = ag.parse_response({"output": [
+            {"type": "function_call", "name": "skill_manage"},
+            {"type": "message", "content": [{"type": "output_text", "text": "saved one skill"}]}]})
+        self.assertEqual((text, tools), ("saved one skill", ["skill_manage"]))
+        self.state_db(self.tmp, "lead", {"a": ("## Skills\n...", 0.1, ["read_file", "skill_manage"]),
+                                         "b": (ONESHOT_PROMPT, 0.1, [])})
+        a = ag.session_info(self.tmp, "lead", "a")
+        self.assertTrue(a["skill_manage_offered"])
+        self.assertEqual(a["tools_called"], ["read_file", "skill_manage"])
+        self.assertFalse(ag.session_info(self.tmp, "lead", "b")["skill_manage_offered"])
+        self.assertEqual(ag.session_info(self.tmp, "lead", "nope"), {})
+
+    def saved_window(self):
+        run = self.tmp / "run"
+        work = run / "work" / "dev-001"
+        work.mkdir(parents=True)
+        cls = clusters.build_clusters(read_window("dev-001"))
+        write_json(work / "clusters.json", cls)
+        write_json(work / kr.FINAL, {"groups": [{"group_id": "g1", "clusters": [c["id"] for c in cls]}],
+                                     "background": []})
+        write_json(run / "predictions" / "dev-001.json", {"window_id": "dev-001", "condition": "t", "groups": [
+            {"group_id": "g1", "confidence": 0.5, "event_ids": [e for c in cls for e in c["event_ids"]]}]})
+        return run, work
+
+    def fake_gateway(self, replies):
+        test = self
+
+        class Fake:
+            def __init__(self, home, log, cwd=None):
+                test.assertEqual(cwd, test.work)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                pass
+
+            def turn(self, profile, text, conversation, timeout=1200):
+                test.assertIn("different network", text)
+                test.assertTrue(conversation.endswith(f"dev-001:feedback:{profile}"))
+                return {"profile": profile, "reply": replies[profile], "session_id": f"s-{profile}", "tools": []}
+        return Fake
+
+    def test_run_feedback_records_cost_tools_and_skill_access(self):
+        run, self.work = self.saved_window()
+        self.state_db(run, "correlator", {"s-correlator": ("## Skills", 0.05, ["memory"])})
+        self.state_db(run, "lead", {"s-lead": ("## Skills", 0.07, ["skill_manage"])})
+        d = learning.run_feedback(run, "dev-001", self.work, "learning-train-r1",
+                                  gateway=self.fake_gateway({"correlator": "saved memory", "lead": "saved a skill"}))
+        self.assertAlmostEqual(json.loads((run / "usage" / "dev-001.feedback.json").read_text())["cost_usd"], 0.12)
+        self.assertEqual(d["feedback_tools"], {"correlator": ["memory"], "lead": ["skill_manage"]})
+        rec = json.loads((self.work / "feedback_lead.json").read_text())
+        self.assertTrue(rec["skill_manage_offered"])
+        self.assertAlmostEqual(rec["cost_usd"], 0.07)
+
+    def test_run_feedback_stops_when_skill_manage_is_hidden(self):
+        import api_gateway as ag
+        run, self.work = self.saved_window()
+        self.state_db(run, "correlator", {"s-correlator": (ONESHOT_PROMPT, 0.05, [])})
+        self.state_db(run, "lead", {"s-lead": ("## Skills", 0.07, [])})
+        with self.assertRaisesRegex(RuntimeError, "skill_manage was not offered"):
+            learning.run_feedback(run, "dev-001", self.work, "r", gateway=self.fake_gateway(
+                {"correlator": "ok", "lead": "ok"}))
+        self.assertTrue((run / "usage" / "dev-001.feedback.json").exists())  # the spend is still on the ledger
+
+    def test_run_feedback_quota_refusal_is_free_and_resumable(self):
+        import batch
+        run, self.work = self.saved_window()
+        self.state_db(run, "correlator", {"s-correlator": ("## Skills", None, [])})
+        self.state_db(run, "lead", {"s-lead": ("## Skills", 0.07, [])})
+        with self.assertRaises(kr.QuotaExhausted):
+            learning.run_feedback(run, "dev-001", self.work, "r", gateway=self.fake_gateway(
+                {"correlator": "Provider rate-limited: usage_window_and_credits_exhausted", "lead": "saved"}))
+        self.assertFalse((run / "usage" / "dev-001.feedback.json").exists())  # train() repeats this feedback
+        spent, complete = batch.run_cost(run)
+        self.assertAlmostEqual(spent, 0.07)
+        self.assertTrue(complete)
+
+    @unittest.skipUnless(shutil.which("hermes"), "hermes not installed")
+    def test_live_gateway_offers_skill_manage_without_a_model_call(self):
+        import api_gateway as ag
+        import urllib.error
+        import urllib.request
+        home = make_fresh_home(self.tmp / "h")
+        learning.set_learning(home, on=True)
+        with ag.Gateway(home, self.tmp / "gateway.log", cwd=self.tmp) as gw:
+            for p in learning.LEARNERS:
+                data, _ = gw._request(p, "toolsets")
+                on = [t for s in data["data"] if s.get("enabled") for t in s["tools"]]
+                self.assertIn("skill_manage", on)
+                self.assertIn("memory", on)
+                self.assertNotIn("terminal", on)
+                self.assertNotIn("kanban_complete", on)
+            req = urllib.request.Request(gw.url("lead", "models"),
+                                         headers={"Authorization": f"Bearer {gw.keys['correlator']}"})
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(e.exception.code, 401)  # one profile's key does not open another's
+        self.assertEqual(list(home.rglob(".env")), [])  # keys removed when the gateway stops
 
 
 if __name__ == "__main__":
