@@ -238,6 +238,8 @@ def runs_cost(home: Path, runs) -> float | None:
     total, seen = 0.0, False
     for r in runs if isinstance(runs, list) else []:
         sid = ((r or {}).get("metadata") or {}).get("worker_session_id")
+        if not sid and (r or {}).get("outcome") == "rate_limited":
+            continue  # a 402 quota-wall attempt made no billed call and has no session: it cost nothing
         c = session_cost(home, r.get("profile", ""), sid)
         if c is None:
             return None  # one attempt without a cost makes the card's cost unknown

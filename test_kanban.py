@@ -166,6 +166,11 @@ class Cost(unittest.TestCase):
         self.assertIsNone(kr.runs_cost(self.home, [self.run_("s1", profile="analyst")]))
         self.assertIsNone(kr.runs_cost(self.home, []))
 
+    def test_quota_wall_attempt_costs_nothing(self):
+        wall = {"id": 2, "profile": "lead", "outcome": "rate_limited", "metadata": None}
+        self.assertAlmostEqual(kr.runs_cost(self.home, [wall, self.run_("s1"), wall]), 0.15)
+        self.assertIsNone(kr.runs_cost(self.home, [wall]))  # nothing billed at all is still unknown
+
     def test_missing_cost_stops_the_batch(self):
         import batch
         run = self.home / "run"

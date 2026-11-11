@@ -135,7 +135,7 @@ def stage0_report(run_dir: Path = HERE / "runs" / "pilot_dev-r3") -> dict:
             con.close()
     if n:
         sc = hscore.score_run(run_dir, "dev")
-        rep["f1_by_dataset"] = {ds: round(v["f1"]["mean"], 3) for ds, v in sc.get("by_dataset", {}).items()}
+        rep["f1_by_dataset"] = {ds: round(v["f1"], 3) for ds, v in sc.get("by_dataset", {}).items()}
     rep["windows_with_revisions"] = sum(1 for v in rep["revision_rounds"].values() if v)
     return rep
 
