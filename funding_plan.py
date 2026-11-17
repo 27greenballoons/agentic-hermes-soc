@@ -1,13 +1,17 @@
 """One-time $500 credit purchase: what runs at a given cost per window, in priority order, and what the leftover buys.
 
     python funding_plan.py --rate 0.35                  # one scenario: main stages, then backups, until $460
-    python funding_plan.py --scenarios                  # bands A-G at 0.25 / 0.35 / 0.45 / 0.55 / 0.70 / 0.90 / 1.10
+    python funding_plan.py --scenarios                  # bands A-G at 0.25 ... 0.85 / 1.00
     python funding_plan.py --scenarios --k 1.15 --md FUNDING_TABLE.md   # rates scaled by portal/estimate factor k
 
 Window counts come from the configs and the real roots in /data/ext_datasets. Items are filled in priority order,
 first fit: a unit (repeat, fold, condition) that does not fit is skipped and the fill goes on to later, smaller
 units, so leftover money is always used. Main stages are ahead of every backup, so a backup can only take money
-the main plan could not use. The $40 floor is filled the same way, from 2026-11-18, with the units still unbought. Measured v2.1 rate: $0.244/window (runs/pilot_dev-r1). Stage 0 runs free inside Plus.
+the main plan could not use. The $40 floor is filled the same way, from 2026-11-18, with the units still unbought. Measured v3 rate in stage 0:
+$0.514/window on dev (runs/pilot_dev-r3); test windows are larger, so plan on about $0.60.
+
+v4 order (2026-11-12): the Hermes-specific arms come first. The reference team (H1) stays because every Hermes arm
+is measured against it; held-out reference runs drop from 3 passes to 2.
 """
 from __future__ import annotations
 
@@ -46,30 +50,39 @@ def items(cfg: dict) -> list[dict]:
     for f, roots in FAMILIES.items():
         train = n_d + sum(n_dev(r) for g, rs in FAMILIES.items() if g != f for r in rs)
         folds.append((f"fold {f}", FEEDBACK * train + sum(n_test(r) for r in roots)))
+    stream_x = 1.3  # a stream window also pays two reflection turns and Hermes' own reviews
     return [
-        {"name": "S1 learning train + freeze", "tier": "main", "units": [("train", FEEDBACK * n_d)]},
-        {"name": "S2 H1 x3 on test_all", "tier": "main", "units": [(f"r{r}", n_all) for r in (1, 2, 3)]},
-        {"name": "S3 learning on test_all", "tier": "main", "units": [("r1", n_all)]},
-        {"name": "S4 held-out H1 x3 (5 roots)", "tier": "main", "units": [(f"r{r}", core_ext) for r in (1, 2, 3)]},
-        {"name": "S5 held-out learning (5 roots)", "tier": "main", "units": [("r1", core_ext)]},
-        {"name": "S6 ablations", "tier": "main",
-         "units": [("D_noroles", n_sub), ("H3_noreview", n_rep), ("D_swapmodels", n_sub), ("D_samemodel", n_sub)]},
-        {"name": "S7 learning passes r2-r3", "tier": "main",
-         "units": [(f"r{r}", FEEDBACK * n_d + n_all + core_ext) for r in (2, 3)]},
-        {"name": "S8 controls", "tier": "main", "units": [("fallback_fixed", n_sub), ("no_lead", 0.1 * n_sub)]},
-        {"name": "B1 3 new GUIDE tenants: H1 x3 + learning", "tier": "backup", "units": [("all", 4 * b1)]},
+        {"name": "S1 learning_native train + curate + freeze", "tier": "main", "units": [("train", FEEDBACK * n_d + 3)]},
+        {"name": "S2 reference H1 x3 on test_all", "tier": "main", "units": [(f"r{r}", n_all) for r in (1, 2, 3)]},
+        {"name": "S3 learning_native on test_all + held-out (5 roots)", "tier": "main",
+         "units": [("test_all", n_all), ("held-out", core_ext)]},
+        {"name": "S4 reference H1 x2 on held-out (5 roots)", "tier": "main",
+         "units": [(f"r{r}", core_ext) for r in (1, 2)]},
+        {"name": "S5 native_stream (test_all + 5 roots, one home, no labels)", "tier": "main",
+         "units": [("stream", stream_x * (n_all + core_ext))]},
+        {"name": "S6 Hermes variants", "tier": "main", "units": [("D_tools", n_sub), ("D_selfdirected", n_sub)]},
+        {"name": "S7 learning_native pass 2", "tier": "main",
+         "units": [("r2", FEEDBACK * n_d + 3 + n_all + core_ext)]},
+        {"name": "S8 model placement + review check", "tier": "main",
+         "units": [("D_samemodel", n_sub), ("D_swapmodels", n_sub), ("H3_noreview", n_rep)]},
         {"name": "B2 broad-training learning (GUIDE, CPTC 2019 never trained)", "tier": "backup",
          "units": [("train+test", FEEDBACK * broad_train + n_all + all_ext)]},
-        {"name": "B3 CPTC 2019 regionals: H1 x3 + learning", "tier": "backup", "units": [("all", 4 * b3)]},
+        {"name": "B6 leave-one-dataset-out learning", "tier": "backup", "units": folds},
+        {"name": "B10 reference H1 r3 on held-out", "tier": "backup", "units": [("r3", core_ext)]},
+        {"name": "B11 learning_native pass 3", "tier": "backup",
+         "units": [("r3", FEEDBACK * n_d + 3 + n_all + core_ext)]},
+        {"name": "B1 3 new GUIDE tenants: H1 x2 + learning_native", "tier": "backup", "units": [("all", 3 * b1)]},
+        {"name": "B3 CPTC 2019 regionals: H1 x2 + learning_native", "tier": "backup", "units": [("all", 3 * b3)]},
+        {"name": "B12 older ablations and controls", "tier": "backup",
+         "units": [("D_noroles", n_sub), ("fallback_fixed", n_sub), ("no_lead", 0.1 * n_sub)]},
         {"name": "B4 ablation repeats r2-r3", "tier": "backup",
          "units": [(f"{c} r{r}", n_rep if c == "H3_noreview" else n_sub) for r in (2, 3)
-                   for c in ("D_noroles", "D_swapmodels", "D_samemodel", "H3_noreview")]},
+                   for c in ("D_tools", "D_swapmodels", "D_samemodel", "H3_noreview")]},
         {"name": "B5 mechanism variants", "tier": "backup",
          "units": [("D_forcedrev", n_sub), ("D_rounds1", n_sub), ("D_rounds3", n_sub)]},
-        {"name": "B6 leave-one-dataset-out learning", "tier": "backup", "units": folds},
         {"name": "B7 cheap team (all Flash Lite, ~0.3x)", "tier": "backup", "units": [("all", 0.3 * (n_sub + all_ext))]},
         {"name": "B8 two-pass learning", "tier": "backup", "units": [("train+test", FEEDBACK * 2 * n_d + n_all + all_ext)]},
-        {"name": "B9 H1 r4-r5 on all held-out", "tier": "backup", "units": [(f"r{r}", all_ext) for r in (4, 5)]},
+        {"name": "B9 reference H1 r4-r5 on all held-out", "tier": "backup", "units": [(f"r{r}", all_ext) for r in (4, 5)]},
     ]
 
 
@@ -121,7 +134,7 @@ def describe(s: dict) -> str:
 
 
 def band(rate: float) -> str:
-    for lim, b in ((0.30, "A"), (0.40, "B"), (0.50, "C"), (0.60, "D"), (0.75, "E"), (1.00, "F")):
+    for lim, b in ((0.30, "A"), (0.40, "B"), (0.50, "C"), (0.60, "D"), (0.75, "E"), (0.85, "F")):
         if rate <= lim:
             return b
     return "G"
@@ -140,7 +153,7 @@ def main(argv=None) -> int:
     for it in items(cfg):
         lines.append(f"| {it['name']} | {', '.join(f'{l} {w:.0f}' for l, w in it['units'])} | "
                      f"{sum(w for _, w in it['units']):.0f} |")
-    rates = [0.25, 0.35, 0.45, 0.55, 0.70, 0.90, 1.10] if a.scenarios else [a.rate]
+    rates = [0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 1.00] if a.scenarios else [a.rate]
     lines += ["", "| Band | $/window | Main stages bought | Backups bought (by 11-18) | Bought with the floor (from 11-18) | "
               "$ by 11-18 | $ floor | $ unspent | Core (S1-S5) by 11-18? |", "|---|---|---|---|---|---|---|---|---|"]
     for r in rates:

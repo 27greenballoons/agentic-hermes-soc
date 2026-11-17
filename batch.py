@@ -26,7 +26,7 @@ import time
 import traceback
 from pathlib import Path
 
-from common import HERE, HermesCaller, apply_models, hermes_version, make_fresh_home, write_json
+from common import HERE, HermesCaller, apply_models, apply_toolsets, hermes_version, make_fresh_home, write_json
 import kanban_runner
 from hscore import read_usage
 from team import run_team
@@ -108,6 +108,8 @@ def main(argv=None) -> int:
     if a.condition not in cfg["conditions"]:
         raise SystemExit(f"unknown condition {a.condition}; choose from {list(cfg['conditions'])}")
     cond = cfg["conditions"][a.condition]
+    if cond.get("stream"):
+        raise SystemExit(f"{a.condition} runs as one stream: python learning.py stream --condition {a.condition}")
     if a.windows:
         wins = a.windows.split(",")
     elif dataset:
@@ -132,6 +134,7 @@ def main(argv=None) -> int:
     if not home.exists():
         make_fresh_home(home)
         apply_models(home, {**cfg["models"], **cond.get("models_override", {})})
+        apply_toolsets(home, cond.get("toolsets"))
     caller = HermesCaller(home=home, timeout=a.timeout)
     write_json(out / "run.json", {"condition": f"hermes-{cond['mode']}", "run_id": out.name,
                                   "experiment": a.condition, "repeat": a.repeat, "hermes_version": version,
@@ -150,7 +153,12 @@ def main(argv=None) -> int:
             if cond["mode"] == "kanban":
                 ans = kanban_runner.run_window(w, out, cond, cfg, home, out.name)
             else:
+                c0 = kanban_runner.home_cost(home)
                 ans = run_team(w, out, cond["mode"], caller, cfg["review_rounds"])
+                if cond["mode"] == "lead":  # the Lead calls the others itself, so only the home's ledger sees them
+                    mine = sum(read_usage(p).get("cost_usd") or 0.0 for p in (out / "usage").glob(f"{w}.*.json"))
+                    write_json(out / "usage" / f"{w}.delegated.json",
+                               {"cost_usd": max(0.0, kanban_runner.home_cost(home) - c0 - mine)})
             print(f"{w}: {len(ans['groups'])} groups, rounds={ans['review_rounds']}, {time.time() - t0:.0f}s, "
                   f"repairs={sum(ans['repairs'].values())}")
         except kanban_runner.QuotaExhausted as e:

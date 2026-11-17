@@ -166,11 +166,15 @@ class Money(unittest.TestCase):
 
     def test_scenarios_never_overspend_and_core_first(self):
         import funding_plan as fp
-        for rate in (0.25, 0.35, 0.45, 0.55, 0.70, 0.90):
+        for rate in (0.25, 0.35, 0.45, 0.55, 0.70, 0.85):
             sc = fp.scenario(CFG, rate)
             self.assertLessEqual(sc["used"], fp.BUDGET - fp.FLOOR + 1e-6)
             self.assertLessEqual(sc["used"] + sc["late_used"], fp.BUDGET + 1e-6)
             self.assertTrue(fp.core_by_1118(sc), rate)
+        self.assertFalse(fp.core_by_1118(fp.scenario(CFG, 0.90)))  # v4 core is 532 windows: band G starts above 0.85
+        self.assertEqual(fp.band(0.90), "G")
+        names = [i["name"].split(" ")[0] for i in fp.items(CFG)]
+        self.assertEqual(names[:8], [f"S{i}" for i in range(1, 9)])   # Hermes arms and their reference first
 
     def test_ledger_and_k(self):
         import spend

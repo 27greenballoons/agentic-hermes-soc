@@ -9,10 +9,12 @@ Phases (state in runs/autopilot/state.json):
               retries 30 minutes later. When done: measured $/window r, mechanics report (revision rounds, raw-alert
               reads, background coverage, dev F1), band; report to runs/autopilot/STAGE0_REPORT.md and Telegram.
   2. purchase waits (read-only portal check) until purchased credit appears, then records the purchase (spend.py
-              mark) and picks the band from r. Band G (r > 1.0) or a broken stage 0 holds until the file
+              mark) and picks the band from r. Band G (r > 0.85) or a broken stage 0 holds until the file
               runs/autopilot/GO exists.
-  3. run      two lanes in parallel. Lane L: learning chain (1, 3, 5, 7, B2, B6, B8). Lane H: H1 and the rest
-              (2, 4, 6, 8, B1, B3, B4, B5, B7, B9). A stage starts only if the portal balance covers its high
+  3. run      three lanes in parallel (v4 order, 2026-11-12). Lane L: learning_native chain (1, 3, 7, B2, B6, B11,
+              B8). Lane S: the native stream (5). Lane H: the reference team and the rest (2, 4, 6a, 6b, 8, B10, B1,
+              B3, B12, B4, B5, B7, B9). Stages 1, 5, 6a and 6b are new code paths: each waits for the file
+              runs/autopilot/OK_<stage>, created after its one-window live check. A stage starts only if the portal balance covers its high
               estimate x1.4 plus what running stages and every unfinished main stage still reserve, plus the $40
               floor until 2026-11-18. Backups that do not fit are skipped (first fit). Main stages are never skipped:
               if one cannot be afforded the lane holds and says so. No stage starts after 2026-11-24.
@@ -45,25 +47,32 @@ FLOOR_FROM = dt.datetime(2026, 11, 18, 0, 0, tzinfo=dt.timezone.utc)
 LAST_START = dt.datetime(2026, 11, 24, 0, 0, tzinfo=dt.timezone.utc)
 FLOOR = 40.0
 MIN_PURCHASE = 50.0          # purchased credit above this means the user bought
-BAND_G = 1.0                 # $/window above which nothing is bought into automatically
-# Global priority (funding_plan.py order). Stages are split into the plan's units where it helps first fit.
-PRIORITY = ["1", "2", "3", "4", "5", "6a", "6b", "7a", "7b", "8", "B1", "B2", "B3", "B4a", "B4b", "B5",
-            "B6a", "B6b", "B6c", "B6d", "B6e", "B7", "B8", "B9a", "B9b"]
-LEARNING = {"1", "3", "5", "7a", "7b", "B2", "B6a", "B6b", "B6c", "B6d", "B6e", "B8"}
-LANES = {"L": [s for s in PRIORITY if s in LEARNING], "H": [s for s in PRIORITY if s not in LEARNING]}
+BAND_G = 0.85                # $/window above which the v4 core (1-5, 532 windows) no longer fits: hold
+# Global priority (funding_plan.py order, v4 of 2026-11-12: Hermes-specific arms first). Stages are split into
+# the plan's units where it helps first fit.
+PRIORITY = ["1", "2", "3", "4", "5", "6a", "6b", "7", "8", "B2", "B6a", "B6b", "B6c", "B6d", "B6e", "B10", "B11",
+            "B1", "B3", "B12", "B4a", "B4b", "B5", "B7", "B8", "B9a", "B9b"]
+LEARNING = {"1", "3", "7", "B2", "B6a", "B6b", "B6c", "B6d", "B6e", "B11", "B8"}
+STREAM = {"5"}               # one home, strictly sequential, long: its own lane
+LANES = {"L": [s for s in PRIORITY if s in LEARNING], "S": [s for s in PRIORITY if s in STREAM],
+         "H": [s for s in PRIORITY if s not in LEARNING and s not in STREAM]}
 CORE = {"1", "2", "3", "4", "5"}            # never skipped
-MAIN = CORE | {"6a", "6b", "7a", "7b", "8"}
-DEPS = {"3": {"1"}, "5": {"1"}, "B1": {"1"}, "B3": {"1"}}
+MAIN = CORE | {"6a", "6b", "7", "8"}
+DEPS = {"3": {"1"}, "B1": {"1"}, "B3": {"1"}}
+# Stages whose code path has never run against a model. Each waits for runs/autopilot/OK_<stage>, created by hand
+# after its one-window live check passed (PLAN_v2.md, v4 verification). 7 and the learning backups reuse stage 1's path.
+NEEDS_CHECK = {"1", "5", "6a", "6b"}
 # stage -> (funding_plan item prefix, unit labels or None for the whole item)
 ITEM = {"1": ("S1", None), "2": ("S2", None), "3": ("S3", None), "4": ("S4", None), "5": ("S5", None),
-        "6a": ("S6", ["D_noroles", "H3_noreview"]), "6b": ("S6", ["D_swapmodels", "D_samemodel"]),
-        "7a": ("S7", ["r2"]), "7b": ("S7", ["r3"]), "8": ("S8", None), "B1": ("B1", None), "B2": ("B2", None),
-        "B3": ("B3", None), "B4a": ("B4", ["D_noroles r2", "D_swapmodels r2", "D_samemodel r2", "H3_noreview r2"]),
-        "B4b": ("B4", ["D_noroles r3", "D_swapmodels r3", "D_samemodel r3", "H3_noreview r3"]), "B5": ("B5", None),
-        "B6a": ("B6", ["fold cptc2018"]), "B6b": ("B6", ["fold excytin"]), "B6c": ("B6", ["fold ainception"]),
-        "B6d": ("B6", ["fold guide"]), "B6e": ("B6", ["fold cptc2019"]), "B7": ("B7", None), "B8": ("B8", None),
-        "B9a": ("B9", ["r4"]), "B9b": ("B9", ["r5"])}
+        "6a": ("S6", ["D_tools"]), "6b": ("S6", ["D_selfdirected"]), "7": ("S7", None), "8": ("S8", None),
+        "B2": ("B2", None), "B6a": ("B6", ["fold cptc2018"]), "B6b": ("B6", ["fold excytin"]),
+        "B6c": ("B6", ["fold ainception"]), "B6d": ("B6", ["fold guide"]), "B6e": ("B6", ["fold cptc2019"]),
+        "B10": ("B10", None), "B11": ("B11", None), "B1": ("B1", None), "B3": ("B3", None), "B12": ("B12", None),
+        "B4a": ("B4", ["D_tools r2", "D_swapmodels r2", "D_samemodel r2", "H3_noreview r2"]),
+        "B4b": ("B4", ["D_tools r3", "D_swapmodels r3", "D_samemodel r3", "H3_noreview r3"]), "B5": ("B5", None),
+        "B7": ("B7", None), "B8": ("B8", None), "B9a": ("B9", ["r4"]), "B9b": ("B9", ["r5"])}
 POLL = 60
+PORTAL_RETRY = 600       # seconds before a failed balance check is tried again
 
 
 def now() -> dt.datetime:
@@ -168,18 +177,28 @@ def portal(max_age: float = 300.0) -> dict | None:
     """Read-only balance check, cached for max_age seconds (pass 0 to force a fresh read)."""
     if _PORTAL["value"] is not None and time.time() - _PORTAL["at"] < max_age:
         return _PORTAL["value"]
+    # A failed check is not retried for PORTAL_RETRY seconds (it used to run every minute for days while logged out).
+    if _PORTAL["value"] is None and time.time() - _PORTAL.get("failed_at", 0.0) < PORTAL_RETRY:
+        return None
     hp = Path.home() / ".hermes/tools/python-3.14.7+20260901-linux-x64/bin/python3"
     r = subprocess.run([str(hp), "-I", str(HERE / "tools" / "portal_balance.py")], capture_output=True, text=True,
                        timeout=90)
     try:
         v = json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
+        _PORTAL.update(value=None, failed_at=time.time())
         log(f"portal check failed: {(r.stderr or r.stdout)[-200:]}")
         return None
     if v.get("total_usable_credits") is None:
+        _PORTAL.update(value=None, failed_at=time.time())
+        if v.get("logged_in") is False or v.get("error"):
+            if not _PORTAL.get("warned"):
+                _PORTAL["warned"] = True
+                notify("Nous Portal login is gone (balance check: logged out). Nothing will start until you run "
+                       "`hermes auth add nous` on the server.")
         log(f"portal check gave no balance: {v}")
         return None
-    _PORTAL.update(at=time.time(), value=v)
+    _PORTAL.update(at=time.time(), value=v, warned=False)
     return v
 
 
@@ -195,10 +214,17 @@ def priority(st: dict) -> list[str]:
 
 def order(st: dict) -> dict[str, list[str]]:
     pr = priority(st)
-    return {"L": [s for s in pr if s in LEARNING], "H": [s for s in pr if s not in LEARNING]}
+    return {"L": [s for s in pr if s in LEARNING], "S": [s for s in pr if s in STREAM],
+            "H": [s for s in pr if s not in LEARNING and s not in STREAM]}
 
 
-def next_stage(st: dict, lane: str, t: dt.datetime, balance: float, rate: float, high=stage_high) -> tuple[str | None, str]:
+def live_ok(stage: str) -> bool:
+    """True unless the stage still waits for its one-window live check (the file runs/autopilot/OK_<stage>)."""
+    return stage not in NEEDS_CHECK or (AP / f"OK_{stage}").exists()
+
+
+def next_stage(st: dict, lane: str, t: dt.datetime, balance: float, rate: float, high=stage_high,
+               checked=None) -> tuple[str | None, str]:
     """The stage this lane should start now, or None with the reason.
 
     Money rule: a stage may start if the balance covers its high estimate plus the high estimates of every
@@ -213,11 +239,17 @@ def next_stage(st: dict, lane: str, t: dt.datetime, balance: float, rate: float,
     pr = priority(st)
     reserve_running = sum(v["reserve"] for v in st["running"].values())
     floor = FLOOR if t < FLOOR_FROM else 0.0
+    unchecked: list[str] = []
     for s in order(st)[lane]:
         if s in finished or s in running:
             continue
         if any(d not in st["done"] for d in DEPS.get(s, ())):
             return None, f"{s} waits for {sorted(DEPS[s])}"
+        if not (checked or live_ok)(s):
+            if s in CORE:
+                return None, f"{s} waits for its live check (runs/autopilot/OK_{s})"
+            unchecked.append(s)  # a non-core stage without its check is passed over, not skipped: later stages go on
+            continue
         need = high(s, rate)
         ahead = [p for p in pr[:pr.index(s)] if p not in finished and p not in running]
         reserve_ahead = sum(high(p, rate) for p in ahead)
@@ -233,6 +265,8 @@ def next_stage(st: dict, lane: str, t: dt.datetime, balance: float, rate: float,
         st["skipped"].append(s)
         finished.add(s)  # stages behind it no longer reserve money for it
         st["notes"].append(f"{t:%m-%d %H:%M} skipped {s}: needs ${need:.0f}, free ${free:.0f}")
+    if unchecked:
+        return None, f"{', '.join(unchecked)} waits for its live check (runs/autopilot/OK_<stage>)"
     return None, "lane finished"
 
 
@@ -364,6 +398,8 @@ def step(st: dict, procs: dict) -> bool:
             log(f"lane {lane}: {why}")
         elif why.startswith("core stage"):
             once_notify(st, f"mainhold:{lane}:{why[:20]}", why)
+        elif "live check" in why:
+            once_notify(st, f"check:{why[:12]}", f"lane {lane}: stage {why}. The other lanes go on.")
     finished = set(st["done"]) | set(st["skipped"]) | set(st["failed"])
     all_stages = set(PRIORITY)
     if not procs and (finished >= all_stages or t >= LAST_START):

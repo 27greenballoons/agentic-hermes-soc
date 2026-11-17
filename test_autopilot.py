@@ -15,74 +15,124 @@ def flat(stage, rate):  # every stage costs $10 at rate 1.0
     return 10.0 * rate
 
 
+OK = lambda s: True  # every live check passed
+
+
+def nxt(st, lane, t, bal, rate=1.0, high=flat, checked=OK):
+    return ap.next_stage(st, lane, t, bal, rate, high, checked)
+
+
 class NextStage(unittest.TestCase):
     def test_lanes_start_with_main_and_respect_deps(self):
         st = fresh()
-        self.assertEqual(ap.next_stage(st, "L", T0, 500, 1.0, flat)[0], "1")
-        self.assertEqual(ap.next_stage(st, "H", T0, 500, 1.0, flat)[0], "2")
-        st["done"] = ["2", "4", "6a", "6b", "8"]
-        st["running"] = {"3": {"lane": "L", "reserve": 0}, "5": {"lane": "L", "reserve": 0}}
-        s, why = ap.next_stage(st, "H", T0, 500, 1.0, flat)
-        self.assertIsNone(s)  # B1 needs stage 1 (learning) done
+        self.assertEqual(nxt(st, "L", T0, 500)[0], "1")
+        self.assertEqual(nxt(st, "H", T0, 500)[0], "2")
+        self.assertEqual(nxt(st, "S", T0, 500)[0], "5")
+        s, why = nxt({**fresh(), "done": ["2"]}, "L", T0, 500, checked=lambda s: s != "1")
+        self.assertIsNone(s)
+        st["done"] = ["2", "4", "6a", "6b", "8", "B10"]
+        st["running"] = {"3": {"lane": "L", "reserve": 0}, "5": {"lane": "S", "reserve": 0}}
+        s, why = nxt(st, "H", T0, 500)
+        self.assertIsNone(s)  # B1 needs stage 1 (learning_native trained and frozen) done
         self.assertIn("waits", why)
         st["done"].append("1")
-        self.assertEqual(ap.next_stage(st, "H", T0, 500, 1.0, flat)[0], "B1")
+        self.assertEqual(nxt(st, "H", T0, 500)[0], "B1")
 
     def test_main_holds_never_skips(self):
         st = fresh()
-        s, why = ap.next_stage(st, "L", T0, 45, 1.0, flat)  # 10 needed, 45 - 40 floor = 5 free
+        s, why = nxt(st, "L", T0, 45)  # 10 needed, 45 - 40 floor = 5 free
         self.assertIsNone(s)
         self.assertIn("never skipped", why)
         self.assertEqual(st["skipped"], [])
 
     def test_stages_ahead_are_reserved_and_backups_first_fit(self):
         st = fresh()
-        st["done"] = ["1", "2", "4", "6a", "6b", "8"]  # 3, 5, 7a, 7b still ahead of B1: 4 x 10 = 40 reserved
-        self.assertEqual(ap.next_stage(st, "H", T0, 100, 1.0, flat)[0], "B1")   # 100 - 40 floor - 40 = 20 >= 10
-        self.assertIsNone(ap.next_stage(st, "H", T0, 85, 1.0, flat)[0])         # 5 free < 10: waits, not skipped
+        st["done"] = ["1", "2", "4", "6a", "6b", "8"]  # 3, 5, 7, B2, B6a-e still ahead of B10: 9 x 10 = 90 reserved
+        self.assertEqual(nxt(st, "H", T0, 150)[0], "B10")  # 150 - 40 floor - 90 = 20 >= 10
+        self.assertIsNone(nxt(st, "H", T0, 135)[0])        # 5 free < 10: waits, not skipped
         self.assertEqual(st["skipped"], [])
         late = dt.datetime(2026, 11, 19, tzinfo=dt.timezone.utc)
         st2 = fresh()
-        st2["done"] = [s for s in ap.MAIN]
+        st2["done"] = [s for s in ap.MAIN] + ap.PRIORITY[ap.PRIORITY.index("B2"):ap.PRIORITY.index("B1")]
         big = lambda s, r: 100.0 if s == "B1" else 10.0
-        s, _ = ap.next_stage(st2, "H", late, 60, 1.0, big)  # floor released; B1 (100) can never fit: skipped
+        s, _ = nxt(st2, "H", late, 60, high=big)  # floor released; B1 (100) can never fit: skipped, B3 takes its place
         self.assertEqual(s, "B3")
         self.assertIn("B1", st2["skipped"])
 
     def test_core_ahead_blocks_later_main(self):
         st = fresh()
         st["done"] = ["1", "2", "3"]
-        # lane L wants 5 (core) - fine; lane H wants 4; with 50: 4 needs 10, ahead none -> starts
-        self.assertEqual(ap.next_stage(st, "H", T0, 50, 1.0, flat)[0], "4")
+        self.assertEqual(nxt(st, "H", T0, 60)[0], "4")   # 60 - 40 = 20; nothing unstarted ahead of 4
         st["running"] = {"4": {"lane": "H", "reserve": 10.0}}
-        self.assertEqual(ap.next_stage(st, "L", T0, 60, 1.0, flat)[0], "5")
+        self.assertEqual(nxt(st, "S", T0, 60)[0], "5")
         st["done"] += ["4", "5"]
         st["running"] = {}
-        # 7a (lane L) has 6a, 6b ahead (lane H, not started): 45 - 40 - 20 = -15 -> waits for them
-        s, why = ap.next_stage(st, "L", T0, 45, 1.0, flat)
+        # 7 (lane L) has 6a, 6b ahead (lane H, not started): 45 - 40 - 20 = -15 -> waits for them
+        s, why = nxt(st, "L", T0, 45)
         self.assertIsNone(s)
 
     def test_running_stages_are_reserved(self):
         st = fresh()
         st["running"] = {"2": {"lane": "H", "reserve": 50.0}}
-        s, why = ap.next_stage(st, "L", T0, 95, 1.0, flat)  # 95 - 50 - 40 = 5 < 10
+        s, why = nxt(st, "L", T0, 95)  # 95 - 50 - 40 = 5 < 10
         self.assertIsNone(s)
 
     def test_floor_and_last_start(self):
         st = fresh()
         late = dt.datetime(2026, 11, 18, 1, 0, tzinfo=dt.timezone.utc)
-        self.assertEqual(ap.next_stage(st, "L", late, 20, 1.0, flat)[0], "1")  # floor released: 20 >= 10
-        self.assertIsNone(ap.next_stage(st, "L", T0, 20, 1.0, flat)[0])        # before: 20 - 40 < 10
+        self.assertEqual(nxt(st, "L", late, 20)[0], "1")  # floor released: 20 >= 10
+        self.assertIsNone(nxt(st, "L", T0, 20)[0])        # before: 20 - 40 < 10
         end = dt.datetime(2026, 11, 24, 0, 0, tzinfo=dt.timezone.utc)
-        self.assertIsNone(ap.next_stage(fresh(), "L", end, 500, 1.0, flat)[0])
+        self.assertIsNone(nxt(fresh(), "L", end, 500)[0])
 
     def test_promote_b5(self):
         st = fresh()
         st["promote_b5"] = True
         h = ap.order(st)["H"]
-        self.assertEqual(h[h.index("8") + 1], "B5")
+        self.assertEqual(h[h.index("B1") - 1], "B5")
         self.assertLess(ap.priority(st).index("B5"), ap.priority(st).index("B1"))
         self.assertEqual(sorted(h), sorted(ap.LANES["H"]))
+
+    def test_v4_order_and_lanes(self):
+        pr = ap.PRIORITY
+        self.assertEqual(pr[:9], ["1", "2", "3", "4", "5", "6a", "6b", "7", "8"])  # Hermes arms before ablations
+        self.assertLess(pr.index("7"), pr.index("8"))            # a second learning pass before model placement
+        self.assertEqual(sorted(sum(ap.LANES.values(), [])), sorted(pr))  # every stage in exactly one lane
+        self.assertEqual(ap.LANES["S"], ["5"])
+        self.assertEqual(set(pr), set(ap.ITEM))
+        for s in pr:
+            self.assertGreater(ap.stage_windows(s), 0, s)        # every stage maps onto funding_plan units
+
+    def test_live_check_gate(self):
+        none = lambda s: s not in ap.NEEDS_CHECK
+        st = fresh()
+        s, why = nxt(st, "L", T0, 500, checked=none)             # core stage 1: the lane waits, nothing is skipped
+        self.assertIsNone(s)
+        self.assertIn("live check", why)
+        self.assertIsNone(nxt(st, "S", T0, 500, checked=none)[0])
+        self.assertEqual(nxt(st, "H", T0, 500, checked=none)[0], "2")   # the reference lane is not held up
+        st["done"] = ["1", "2", "3", "4", "5"]
+        s, why = nxt(st, "H", T0, 500, checked=none)             # 6a, 6b unchecked: passed over, 8 runs
+        self.assertEqual(s, "8")
+        self.assertEqual(st["skipped"], [])
+        st["done"] += ["7", "8"] + [x for x in ap.PRIORITY if x.startswith("B")]
+        s, why = nxt(st, "H", T0, 500, checked=none)
+        self.assertIsNone(s)
+        self.assertIn("live check", why)                         # not "lane finished": 6a and 6b are still owed
+        self.assertNotEqual(why, "lane finished")
+        self.assertEqual(nxt(st, "H", T0, 500, checked=lambda s: s != "6b")[0], "6a")
+
+    def test_live_ok_reads_control_files(self):
+        import tempfile
+        from pathlib import Path
+        saved, ap.AP = ap.AP, Path(tempfile.mkdtemp())
+        try:
+            self.assertTrue(ap.live_ok("2"))
+            self.assertFalse(ap.live_ok("1"))
+            (ap.AP / "OK_1").write_text("")
+            self.assertTrue(ap.live_ok("1"))
+        finally:
+            ap.AP = saved
 
 
 class Band(unittest.TestCase):
@@ -105,7 +155,7 @@ class Simulation(unittest.TestCase):
             progressed = False
             n_skipped = len(st["skipped"])
             for lane in ap.LANES:
-                s, why = ap.next_stage(st, lane, t, bal, rate)
+                s, why = ap.next_stage(st, lane, t, bal, rate, checked=OK)
                 if s:
                     cost = ap.stage_high(s, rate) / 1.25  # the expected spend (high = 1.25x expected)
                     bal -= cost
@@ -121,12 +171,18 @@ class Simulation(unittest.TestCase):
         return st, spent
 
     def test_rates(self):
-        for rate in (0.25, 0.35, 0.45, 0.55, 0.70, 0.90):
+        for rate in (0.25, 0.35, 0.45, 0.55, 0.62, 0.70):
             st, spent = self.simulate(rate)
             self.assertLessEqual(spent, 500.0, rate)
             self.assertTrue({"1", "2", "3", "4", "5"} <= set(st["done"]), (rate, st["done"]))
+        st, spent = self.simulate(0.90)  # far above the measured $0.51: the stream (5) no longer fits its high
+        self.assertLessEqual(spent, 500.0)       # estimate, so its lane holds and says so; nothing overspends
+        self.assertTrue({"1", "2", "3", "4"} <= set(st["done"]), st["done"])
+        self.assertNotIn("5", st["skipped"])
         st, _ = self.simulate(0.25)
-        self.assertIn("B1", st["done"])  # cheap scenario: backups run
+        self.assertIn("B2", st["done"])  # cheap scenario: backups run
+        st, _ = self.simulate(0.62)      # the likely test-window rate: every Hermes arm still runs
+        self.assertTrue({"6a", "6b", "7"} <= set(st["done"]), st["done"])
 
 
 class FakeProc:
@@ -145,7 +201,7 @@ class StateMachine(unittest.TestCase):
         from pathlib import Path
         self.tmp = Path(tempfile.mkdtemp())
         self.saved = {k: getattr(ap, k) for k in ("AP", "STATE", "now", "run_stage", "portal", "stage0_report",
-                                                  "notify", "write_stage0_report", "recut_rate")}
+                                                  "notify", "write_stage0_report", "recut_rate", "live_ok")}
         ap.AP, ap.STATE = self.tmp, self.tmp / "state.json"
         self.t = [ap.STAGE0_AT - dt.timedelta(hours=1)]
         self.rc = {"0": 0}
@@ -159,6 +215,7 @@ class StateMachine(unittest.TestCase):
         ap.notify = lambda m: self.msgs.append(m)
         ap.write_stage0_report = lambda rep: None
         ap.recut_rate = lambda st: 0.35
+        ap.live_ok = lambda s: s != "5"   # the stream's live check has not been done yet
 
     def tearDown(self):
         for k, v in self.saved.items():
@@ -195,7 +252,11 @@ class StateMachine(unittest.TestCase):
         self.assertEqual(st["phase"], "run")
         self.t[0] = dt.datetime(2026, 11, 12, 12, 0, tzinfo=dt.timezone.utc)
         ap.step(st, procs)
-        self.assertEqual(sorted(st["running"]), ["1", "2"])        # both lanes start their first core stage
+        self.assertEqual(sorted(st["running"]), ["1", "2"])        # L and H start; S waits for its live check
+        self.assertTrue(any("live check" in m for m in self.msgs))
+        ap.live_ok = lambda s: True
+        ap.step(st, procs)
+        self.assertEqual(sorted(st["running"]), ["1", "2", "5"])   # the stream runs beside them in its own lane
 
     def test_stage0_quota_with_enough_windows_reports(self):
         ap_n, ap.n_stage0_done = ap.n_stage0_done, lambda: 9

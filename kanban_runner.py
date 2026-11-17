@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 import clusters
-from common import HERE, apply_models, make_fresh_home, read_window, write_json, write_prediction
+from common import HERE, apply_models, link_auth, make_fresh_home, read_window, write_json, write_prediction
 from hscore import usage_from_obj
 from team import clean_groups
 
@@ -44,7 +44,7 @@ class Board:
     def __init__(self, home: Path, run_name: str):
         self.slug = slug(run_name)
         self.home = Path(home)
-        self.env = dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_BOARD=self.slug)
+        self.env = dict(os.environ, HERMES_HOME=str(link_auth(Path(home))), HERMES_KANBAN_BOARD=self.slug)
 
     def cli(self, *args, check=True) -> str:
         r = subprocess.run(["hermes", "kanban", *args], capture_output=True, text=True, env=self.env)
@@ -228,6 +228,26 @@ def session_cost(home: Path, profile: str, session_id: str) -> float | None:
         con.close()
     vals = [a if a else e for e, a in rows if (a or e) is not None]
     return sum(vals) if vals else None
+
+
+def home_cost(home: Path) -> float:
+    """Everything Hermes recorded as spent under one home, over all profiles and sessions (cards, API-server
+    turns, background reviews, curator). Used as a before/after difference by the native arms, where Hermes
+    starts sessions of its own that no card or turn id points to."""
+    import sqlite3
+    total = 0.0
+    for db in sorted(Path(home).glob("profiles/*/state.db")) + [Path(home) / "state.db"]:
+        if not db.exists():
+            continue
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            rows = con.execute("select estimated_cost_usd, actual_cost_usd from session_model_usage").fetchall()
+        except sqlite3.Error:
+            rows = []
+        finally:
+            con.close()
+        total += sum((a if a else e) or 0.0 for e, a in rows)
+    return total
 
 
 def runs_cost(home: Path, runs) -> float | None:

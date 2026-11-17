@@ -121,7 +121,7 @@ class HermesCaller:
     def __init__(self, home: Path | None = None, timeout: int = 900):
         self.env = dict(os.environ)
         if home:
-            self.env["HERMES_HOME"] = str(home)
+            self.env["HERMES_HOME"] = str(link_auth(Path(home)))
         self.timeout = timeout
 
     def __call__(self, profile: str, prompt: str, usage_file: Path | None = None) -> str:
@@ -145,16 +145,45 @@ def make_fresh_home(home: Path, source: Path = Path.home() / ".hermes") -> Path:
         for f in ("config.yaml", "SOUL.md", "profile.yaml"):
             shutil.copy(source / "profiles" / p / f, home / "profiles" / p / f)
     shutil.copy(source / "config.yaml", home / "config.yaml")
-    (home / "auth.json").symlink_to(source / "auth.json")
+    link_auth(home, source)
+    return home
+
+
+def link_auth(home: Path, source: Path = Path.home() / ".hermes") -> Path:
+    """Point a run home's auth.json AND auth.lock at the real ones. Nous refresh tokens are single-use, and Hermes
+    takes its cross-process lock at <home>/auth.lock without following the auth.json symlink, so a run home with its
+    own auth.lock lets a run's workers and another process (the autopilot's balance check) refresh the same token at
+    once; the portal then revokes the whole login as token reuse (2026-11-12). Idempotent; safe on resumed homes."""
+    if Path(home).resolve() == Path(source).resolve():
+        return home
+    (source / "auth.lock").touch(exist_ok=True)
+    for name in ("auth.json", "auth.lock"):
+        link, target = home / name, source / name
+        if link.is_symlink() and Path(os.readlink(link)) == target:
+            continue
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(target)
     return home
 
 
 def apply_models(home: Path, models: dict) -> None:
     """Set each profile's default model inside an isolated home, so cards a Lead creates later (which carry no
     per-card override) still run on the model the condition specifies."""
-    env = dict(os.environ, HERMES_HOME=str(home))
+    env = dict(os.environ, HERMES_HOME=str(link_auth(Path(home))))
     for profile, model in models.items():
         r = subprocess.run(["hermes", "-p", profile, "config", "set", "model.default", model],
                            capture_output=True, text=True, env=env)
         if r.returncode != 0:
             raise RuntimeError(f"could not set {profile} model: {r.stderr[-200:]}")
+
+
+def apply_toolsets(home: Path, toolsets: dict | None) -> None:
+    """Replace the CLI toolsets of the named profiles inside an isolated home (kanban workers get exactly their
+    profile's CLI toolsets). Used by conditions that give a role more tools than the reference team has."""
+    import yaml
+    for profile, tools in (toolsets or {}).items():
+        path = home / "profiles" / profile / "config.yaml"
+        cfg = yaml.safe_load(path.read_text()) or {}
+        cfg.setdefault("platform_toolsets", {})["cli"] = list(tools)
+        path.write_text(yaml.safe_dump(cfg, sort_keys=False))

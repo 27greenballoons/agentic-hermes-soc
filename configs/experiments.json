@@ -168,7 +168,7 @@
    "rounds": 2,
    "learning": true,
    "train_windows": "dev_windows",
-   "purpose": "H5: the same team after a training pass over the 10 dev windows with memory and skills on and an analyst's scored feedback after each window (learning.py train), frozen (learning.py freeze), then run on all 50 test windows with no feedback. Compared with H1_main on the same windows, by dev/test overlap stratum (compare.py --by-overlap)"
+   "purpose": "(v4: not in the queue; kept as the fenced variant: nudges, session_search and curator off.) H5: the same team after a training pass over the 10 dev windows with memory and skills on and an analyst's scored feedback after each window (learning.py train), frozen (learning.py freeze), then run on all 50 test windows with no feedback. Compared with H1_main on the same windows, by dev/test overlap stratum (compare.py --by-overlap)"
   },
   "learning_broad": {
    "mode": "kanban",
@@ -200,7 +200,8 @@
     "cptc2019",
     "cptc2019r"
    ],
-   "purpose": "Backup B2: learning arm trained on more varied data (original dev + the dev windows of CPTC 2018, ExCyTIn, AInception). The GUIDE and CPTC 2019 families are never trained on, so they test transfer to unseen families; compared with `learning` (original dev only)."
+   "purpose": "Backup B2: learning arm trained on more varied data (original dev + the dev windows of CPTC 2018, ExCyTIn, AInception). The GUIDE and CPTC 2019 families are never trained on, so they test transfer to unseen families; compared with `learning` (original dev only).",
+   "native": true
   },
   "learning_lodo_cptc2018": {
    "mode": "kanban",
@@ -233,7 +234,8 @@
    "eval_roots": [
     "cptc2018"
    ],
-   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the cptc2018 family"
+   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the cptc2018 family",
+   "native": true
   },
   "learning_lodo_excytin": {
    "mode": "kanban",
@@ -266,7 +268,8 @@
    "eval_roots": [
     "excytin"
    ],
-   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the excytin family"
+   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the excytin family",
+   "native": true
   },
   "learning_lodo_ainception": {
    "mode": "kanban",
@@ -299,7 +302,8 @@
    "eval_roots": [
     "ainception"
    ],
-   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the ainception family"
+   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the ainception family",
+   "native": true
   },
   "learning_lodo_guide": {
    "mode": "kanban",
@@ -332,7 +336,8 @@
     "guide_t66",
     "guide_t24"
    ],
-   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the guide family"
+   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the guide family",
+   "native": true
   },
   "learning_lodo_cptc2019": {
    "mode": "kanban",
@@ -363,7 +368,8 @@
     "cptc2019",
     "cptc2019r"
    ],
-   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the cptc2019 family"
+   "purpose": "Backup B6: leave-one-dataset-out learning; trained on original dev + every other family's dev windows, tested only on the cptc2019 family",
+   "native": true
   },
   "learning_2pass": {
    "mode": "kanban",
@@ -371,7 +377,8 @@
    "rounds": 2,
    "learning": true,
    "passes": 2,
-   "purpose": "Backup B8: the learning arm trained twice over the original dev windows before freezing: does more experience keep helping or overfit?"
+   "purpose": "Backup B8: the learning arm trained twice over the original dev windows before freezing: does more experience keep helping or overfit?",
+   "native": true
   },
   "D_forcedrev": {
    "mode": "kanban",
@@ -402,6 +409,53 @@
     "correlator": "google/gemini-3.1-flash-lite"
    },
    "purpose": "Backup B7: the cheapest model (Gemini 3.1 Flash Lite) in every role: bottom of the cost/quality curve"
+  },
+  "learning_native": {
+   "mode": "kanban",
+   "windows": "test_all",
+   "rounds": 2,
+   "learning": true,
+   "native": true,
+   "train_windows": "dev_windows",
+   "purpose": "v4 main Hermes arm (replaces `learning` in the queue). The same team after a training pass over the 10 dev windows with Hermes running as shipped: memory, skills, session_search and the skill/memory nudges on, an analyst's scored feedback after each window, then one curator consolidation pass (`learning.py curate`), then frozen. Test windows run from the frozen home with no feedback and no writes. Compared with H1_main (fresh home) per dataset and per held-out root."
+  },
+  "native_stream": {
+   "mode": "kanban",
+   "windows": "test_all",
+   "rounds": 2,
+   "native": true,
+   "stream": true,
+   "stream_roots": [
+    "cptc2018",
+    "excytin",
+    "ainception",
+    "guide",
+    "cptc2019"
+   ],
+   "purpose": "v4: Hermes as a self-improving agent with no labels at all. One home that is never reset; memory, skills, session_search and nudges on; the original test windows and the five held-out roots run as one stream in a fixed interleaved order (learning.py stream); after each window each learner gets one label-free reflection turn. Reported as F1 against position in the stream and against H1_main on the same windows. Exploratory: position and window difficulty are confounded."
+  },
+  "D_tools": {
+   "mode": "kanban",
+   "windows": "test_windows",
+   "rounds": 2,
+   "toolsets": {
+    "analyst": [
+     "file",
+     "terminal",
+     "code_execution"
+    ],
+    "correlator": [
+     "file",
+     "terminal",
+     "code_execution"
+    ]
+   },
+   "purpose": "v4: same team, models and prompts as H1_main, but the Analyst and Correlator also get the terminal and code_execution toolsets (the reference gives them `file` only), so they can query the alert file with code. H1_main minus D_tools on the same windows: F1, FCR and cost."
+  },
+  "D_selfdirected": {
+   "mode": "lead",
+   "windows": "test_windows",
+   "purpose": "v4: the Lead is given the window and delegates to the Analyst and Correlator itself (team.py mode `lead`; no board, no cards created by code). Measures what the code-built pipeline adds or costs against a Lead that directs its own team. Dropped, not repaired, if its one dev check fails."
   }
  },
  "test_all": [
@@ -494,5 +548,6 @@
   "test-034",
   "test-037"
  ],
- "_note_h5_windows": "H5 (learning arm): the 25 test windows plus the 5 other test windows that share no campaign with dev, so the learned profile can be judged on 6 windows it cannot have memorised. Report by overlap stratum (compare.py --by-overlap)."
+ "_note_h5_windows": "H5 (learning arm): the 25 test windows plus the 5 other test windows that share no campaign with dev, so the learned profile can be judged on 6 windows it cannot have memorised. Report by overlap stratum (compare.py --by-overlap).",
+ "_note_v4": "2026-11-12 v4: the question is what Hermes' own features add. H1_main is the reference; learning_native, native_stream, D_tools and D_selfdirected are the Hermes arms. All learning_* conditions are native (curate before freeze). See PLAN_v2.md, section v4."
 }

@@ -48,7 +48,7 @@ import api_gateway as ag
 import batch
 import hscore
 import kanban_runner as kr
-from common import DATA_DIR, HERE, HERMES_PROFILES, apply_models, make_fresh_home, read_window, write_json
+from common import DATA_DIR, HERE, HERMES_PROFILES, apply_models, apply_toolsets, link_auth, make_fresh_home, read_window, write_json
 
 CONDITION = "learning"
 EXT_ROOT = Path("/data/ext_datasets")
@@ -86,31 +86,47 @@ def _profile_cfg(home: Path, profile: str) -> Path:
     return home / "profiles" / profile / "config.yaml"
 
 
-def set_learning(home: Path, on: bool) -> None:
+NATIVE_NUDGE = 10  # Hermes' shipped default for memory.nudge_interval and skills.creation_nudge_interval
+
+
+def set_learning(home: Path, on: bool, native: bool = False) -> None:
     """Training: memory + skills tools on, nudges and curator off. Frozen: memory injected but the memory tool
-    removed; skills stay readable (skill_manage shares the toolset, so `check` verifies nothing changed)."""
+    removed; skills stay readable (skill_manage shares the toolset, so `check` verifies nothing changed).
+
+    native=True (the `native` conditions) runs training the way Hermes ships: the memory and skill nudges at their
+    defaults, so Hermes' own background review may save memory or write a skill after a turn, and session_search
+    on, so an agent can look up its earlier windows. The automatic curator stays off (it is triggered by days of
+    inactivity, which never happens here); `learning.py curate` runs its consolidation pass once, on purpose.
+    What fires where: the skill review needs skill_manage, so it can only fire in API-server turns (feedback or
+    reflection), after a turn of 10+ tool calls; the memory review counts user turns of one conversation, and every
+    turn here is its own conversation, so memory is saved by the agent in the open, not by the review.
+    Frozen homes are the same in both variants: nudges 0, no memory tool, no session_search."""
+    nudge = NATIVE_NUDGE if (on and native) else 0
     for p in HERMES_PROFILES:
         path = _profile_cfg(home, p)
         cfg = yaml.safe_load(path.read_text()) or {}
         mem = cfg.setdefault("memory", {})
-        mem.update({"memory_enabled": True, "user_profile_enabled": False, "nudge_interval": 0})
-        cfg.setdefault("skills", {})["creation_nudge_interval"] = 0
+        mem.update({"memory_enabled": True, "user_profile_enabled": False, "nudge_interval": nudge})
+        cfg.setdefault("skills", {})["creation_nudge_interval"] = nudge
         cfg.setdefault("curator", {})["enabled"] = False
         tools = cfg.setdefault("platform_toolsets", {}).setdefault("cli", [])
-        for t in ("memory", "skills"):
+        for t in ("memory", "skills") + (("session_search",) if on and native else ()):
             if t not in tools:
                 tools.append(t)
         if not on:
-            tools.remove("memory")
+            for t in ("memory", "session_search"):
+                if t in tools:
+                    tools.remove(t)
         path.write_text(yaml.safe_dump(cfg, sort_keys=False))
         (home / "profiles" / p / ".no-bundled-skills").touch()
-    ag.configure(home) if on else ag.unconfigure(home)
+    ag.configure(home, extra=("session_search",) if native else ()) if on else ag.unconfigure(home)
 
 
 def make_train_home(home: Path, cfg: dict, cond: dict) -> None:
     make_fresh_home(home)
     apply_models(home, {**cfg["models"], **cond.get("models_override", {})})
-    set_learning(home, on=True)
+    apply_toolsets(home, cond.get("toolsets"))
+    set_learning(home, on=True, native=bool(cond.get("native")))
 
 
 def learned(home: Path) -> dict:
@@ -194,19 +210,43 @@ def feedback_body(window_id: str, work: Path, review: str, role: str) -> str:
             f"with a one-line summary of what you saved.")
 
 
+def reflection_body(window_id: str, work: Path, role: str) -> str:
+    """The label-free turn of `native_stream`: nobody scored the window, the agent looks back at its own work."""
+    what = "grouping" if role == "correlator" else "review and final answer"
+    return (f"You have finished window {window_id}. Nobody has graded it and there are no labels. Your files for this "
+            f"window are in {work} (annotated_table.txt, clusters.json, window.jsonl, groups*.json, {kr.FINAL}, and "
+            f"anything you wrote there). Look back at your own {what}: where you were unsure, which evidence settled "
+            f"a doubtful link, what took longest, and what you would do the same way on the next window. Then save "
+            f"what is worth keeping with the memory tool, or as a skill if it is a reusable procedure (for example a "
+            f"way of querying the alert file that would work on any window). Save only what would hold on a different "
+            f"network with different hosts, addresses, rules and campaigns: no window ids, event ids, cluster ids, "
+            f"hostnames, IP addresses or user names. Merge with and correct what you already saved rather than "
+            f"appending; keep memory short. If nothing general follows from this window, save nothing. Then reply "
+            f"with a one-line summary of what you saved.")
+
+
 def run_feedback(home: Path, window_id: str, work: Path, run_name: str, src: tuple[str, Path] | None = None,
-                 timeout=1200, gateway=ag.Gateway) -> dict:
+                 timeout=1200, gateway=ag.Gateway, labels: bool = True, native: bool = False) -> dict:
     """The feedback turns of one window, one per learner, in parallel, each in its own API-server session (see the
-    module docstring for why not on the board). Writes feedback_<role>.json and the window's feedback usage file."""
+    module docstring for why not on the board). Writes feedback_<role>.json and the window's feedback usage file.
+    labels=False sends the label-free reflection turn instead (no truth is read at all). native=True keeps the
+    gateway up until Hermes' background review has gone quiet, so stopping it cannot cut a review short."""
     from concurrent.futures import ThreadPoolExecutor
-    review, data = feedback(window_id, work, src=src)
-    (work / "feedback.txt").write_text(review + "\n")
+    if labels:
+        review, data = feedback(window_id, work, src=src)
+        (work / "feedback.txt").write_text(review + "\n")
+        body = lambda r: feedback_body(window_id, work, review, r)
+    else:
+        data = {"window_id": window_id}
+        body = lambda r: reflection_body(window_id, work, r)
     run_dir = work.parent.parent
     with gateway(home, run_dir / "gateway.log", cwd=work) as gw:
         with ThreadPoolExecutor(len(LEARNERS)) as ex:
-            futs = {r: ex.submit(gw.turn, r, feedback_body(window_id, work, review, r),
+            futs = {r: ex.submit(gw.turn, r, body(r),
                                  f"{run_name}:{window_id}:feedback:{r}", timeout) for r in LEARNERS}
             turns = {r: f.result() for r, f in futs.items()}
+        if native:
+            data["review_wait_s"] = round(ag.wait_quiet(home, LEARNERS), 1)
     cost, missing, quota, no_skill = 0.0, False, [], []
     for r, t in turns.items():
         c = kr.session_cost(home, r, t["session_id"])
@@ -294,6 +334,7 @@ def train(a, cfg, cond) -> int:
                                         "soul_sha256": batch.soul_hashes(home),
                                         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     log = []
+    native = bool(cond.get("native"))
     for w, src in todo:
         spent, complete = batch.run_cost(TRAIN_DIR)
         if not complete:
@@ -303,13 +344,16 @@ def train(a, cfg, cond) -> int:
             print(f"cap reached: ${spent:.2f}; stopping. Re-run to resume.")
             return 2
         t0 = time.time()
+        mark = cost_mark(TRAIN_DIR, home) if native else None
         try:
             if not (TRAIN_DIR / "predictions" / f"{w}.json").exists():
                 kr.run_window(w, TRAIN_DIR, cond, cfg, home, TRAIN_DIR.name, src)
-            d = run_feedback(home, w, TRAIN_DIR / "work" / w, TRAIN_DIR.name, src=src)
+            d = run_feedback(home, w, TRAIN_DIR / "work" / w, TRAIN_DIR.name, src=src, native=native)
         except kr.QuotaExhausted as e:
             print(f"{w}: STOPPED, provider quota: {e}. Re-run to resume.")
             return 5
+        if native:
+            d["reviews_cost_usd"] = write_extra_cost(TRAIN_DIR, home, w, mark)
         d["learned"] = digest(learned(home))
         log.append(d)
         with (TRAIN_DIR / "training_log.jsonl").open("a") as f:
@@ -320,12 +364,204 @@ def train(a, cfg, cond) -> int:
     return 0
 
 
+def cost_mark(run_dir: Path, home: Path) -> tuple[float, set[str]]:
+    """Where the home's own cost ledger and the run's usage files stand before a window (native arms)."""
+    return kr.home_cost(home), {p.name for p in (run_dir / "usage").glob("*.json")}
+
+
+def write_extra_cost(run_dir: Path, home: Path, key: str, mark: tuple[float, set[str]]) -> float:
+    """What the home spent since `mark` beyond the cards and turns already written to usage files: Hermes'
+    background reviews and anything else it started by itself. Written as usage/<key>.reviews.json so the cap and
+    the ledger see it."""
+    c0, before = mark
+    counted = sum(hscore.read_usage(p).get("cost_usd") or 0.0
+                  for p in (run_dir / "usage").glob("*.json") if p.name not in before)
+    extra = max(0.0, kr.home_cost(home) - c0 - counted)
+    write_json(run_dir / "usage" / f"{key}.reviews.json", {"cost_usd": extra})
+    return extra
+
+
+def curate(a, cfg, cond) -> int:
+    """One curator consolidation pass per learner on the training home, between training and freezing (native
+    conditions only). Hermes merges and tidies the skills the team wrote; the before/after is kept. A curator that
+    fails or has nothing to do is recorded and does not stop the plan."""
+    TRAIN_DIR = train_dir(a.condition, a.repeat)
+    home, done = TRAIN_DIR / "home", TRAIN_DIR / "curator.json"
+    if not cond.get("native"):
+        raise SystemExit(f"{a.condition} is not a native condition; the curator is not part of it")
+    if done.exists():
+        print(f"already curated -> {done}")
+        return 0
+    if not (TRAIN_DIR / "usage" / f"{training_set(cfg, cond)[-1][0]}.feedback.json").exists():
+        raise SystemExit("training is not finished")
+    before = learned(home)
+    n_skills = sum("/skills/" in k for k in before)
+    print(f"{a.condition} curate: {n_skills} skills in {home}")
+    if not a.execute:
+        print("dry run: nothing called. Add --execute.")
+        return 0
+    (TRAIN_DIR / "learned_pre_curator.md").write_text(
+        "".join(f"## {k}\n\n{v}\n\n" for k, v in before.items()) or "(nothing learned)\n")
+    mark, out = cost_mark(TRAIN_DIR, home), {"skills_before": n_skills, "profiles": {}}
+    for p in LEARNERS if n_skills else ():
+        path = _profile_cfg(home, p)
+        c = yaml.safe_load(path.read_text()) or {}
+        c.setdefault("curator", {})["enabled"] = True
+        path.write_text(yaml.safe_dump(c, sort_keys=False))
+        try:
+            r = subprocess.run(["hermes", "-p", p, "curator", "run", "--consolidate"], capture_output=True, text=True,
+                               timeout=1800, env=dict(os.environ, HERMES_HOME=str(link_auth(Path(home)))))
+            out["profiles"][p] = {"exit": r.returncode}
+            (TRAIN_DIR / f"curator_{p}.log").write_text((r.stdout or "") + (r.stderr or ""))
+        except subprocess.TimeoutExpired:
+            out["profiles"][p] = {"exit": "timeout"}
+        finally:
+            c["curator"]["enabled"] = False
+            path.write_text(yaml.safe_dump(c, sort_keys=False))
+    after = learned(home)
+    out.update(skills_after=sum("/skills/" in k for k in after),
+               changed=sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k)),
+               cost_usd=write_extra_cost(TRAIN_DIR, home, "curator", mark))
+    write_json(done, out)
+    print(f"curated: skills {out['skills_before']} -> {out['skills_after']}, {len(out['changed'])} items changed, "
+          f"${out['cost_usd']:.2f}")
+    return 0
+
+
+# --- native_stream: one home, never reset, no labels -------------------------------------------------------
+
+def stream_dir(condition: str, repeat: int) -> Path:
+    return HERE / "runs" / f"{condition}-stream-r{repeat}"
+
+
+def interleave(sources: list[tuple[str, list[str]]]) -> list[tuple[str, str]]:
+    """One fixed order over several window lists, each spread evenly through the whole stream: window i of n sits
+    at (i + 0.5) / n. So no source is all at the start or all at the end, whatever the list sizes."""
+    pos = [((i + 0.5) / len(ws), si, name, w) for si, (name, ws) in enumerate(sources) for i, w in enumerate(ws)]
+    return [(name, w) for _, _, name, w in sorted(pos)]
+
+
+def stream_set(cfg: dict, cond: dict) -> list[tuple[str, tuple[str, Path] | None, str | None]]:
+    """(key, source, dataset) in stream order. The original test windows are split by dataset first (dataset is
+    read from the window's detectors, never from truth), then interleaved with every root in `stream_roots`."""
+    from common import dataset_of
+    by_ds = defaultdict(list)
+    for w in cfg[cond.get("windows", "test_all")]:
+        by_ds[dataset_of(w)].append(w)
+    sources = [(f"default/{ds}", ws) for ds, ws in sorted(by_ds.items())]
+    for root in cond.get("stream_roots", []):
+        d = EXT_ROOT / root
+        sources.append((root, sorted(p.stem for p in (d / "windows" / "test").glob("*.jsonl"))))
+    out = []
+    for name, w in interleave(sources):
+        if name.startswith("default/"):
+            out.append((w, None, None))
+        else:
+            out.append((f"{name}.{w}", (w, EXT_ROOT / name), name))
+    return out
+
+
+def stream(a, cfg, cond) -> int:
+    """Run the stream. Resumable: a window is done when its reflection usage file exists."""
+    if not cond.get("stream"):
+        raise SystemExit(f"{a.condition} is not a stream condition")
+    SD = stream_dir(a.condition, a.repeat)
+    home = SD / "home"
+    wins = stream_set(cfg, cond)
+    todo = [x for x in wins if not (SD / "usage" / f"{x[0]}.feedback.json").exists()]
+    print(f"{a.condition} stream: {len(wins)} windows in one fixed order, {len(wins) - len(todo)} done -> {SD}")
+    if not a.execute:
+        print("dry run: nothing called. Add --execute and --cap-usd.")
+        return 0
+    version = batch.check_version(cfg, a.config, True)
+    if not home.exists():
+        make_train_home(home, cfg, cond)
+    write_json(SD / "run.json", {"condition": "hermes-native-stream", "run_id": SD.name, "experiment": a.condition,
+                                 "hermes_version": version, "models": cfg["models"],
+                                 "order": [[k, list(map(str, src)) if src else None] for k, src, _ in wins],
+                                 "soul_sha256": batch.soul_hashes(home),
+                                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    order = {k: i for i, (k, _, _) in enumerate(wins)}
+    failures = 0
+    for key, src, _ in todo:
+        spent, complete = batch.run_cost(SD)
+        if not complete:
+            print("a window reported no cost; stopping (cap cannot be enforced)")
+            return 4
+        if spent >= a.cap_usd:
+            print(f"cap reached: ${spent:.2f}; stopping. Re-run to resume.")
+            return 2
+        t0, mark = time.time(), cost_mark(SD, home)
+        try:
+            if not (SD / "predictions" / f"{key}.json").exists():
+                kr.run_window(key, SD, cond, cfg, home, SD.name, src)
+            d = run_feedback(home, key, SD / "work" / key, SD.name, src=src, labels=False, native=True)
+        except kr.QuotaExhausted as e:
+            print(f"{key}: STOPPED, provider quota: {e}. Re-run to resume.")
+            return 5
+        except Exception as e:  # noqa: BLE001  a failed window scores F1 0 later; the stream goes on
+            failures += 1
+            with (SD / "failures.log").open("a") as f:
+                f.write(f"--- {key}\n{e!r}\n")
+            write_json(SD / "usage" / f"{key}.feedback.json", {"cost_usd": 0.0, "failed": True})
+            write_extra_cost(SD, home, key, mark)
+            print(f"{key}: FAILED ({e!r:.120})")
+            if failures >= a.max_failures:
+                print("too many failures; stopping")
+                return 3
+            continue
+        d.update(position=order[key], reviews_cost_usd=write_extra_cost(SD, home, key, mark),
+                 learned=digest(learned(home)), seconds=round(time.time() - t0))
+        with (SD / "stream_log.jsonl").open("a") as f:
+            f.write(json.dumps(d) + "\n")
+        print(f"{key}: position {order[key]}, {d['seconds']}s, learned items {len(d['learned'])}")
+    spent, _ = batch.run_cost(SD)
+    print(f"done. spent ${spent:.2f}")
+    return export(a, cfg, cond)
+
+
+def export(a, cfg, cond) -> int:
+    """Copy the stream's predictions into ordinary per-dataset run folders (runs/<condition>-r<N> for the original
+    test windows, runs/<condition>-<dataset>-r<N> for each root), so hscore and compare read them like any run.
+    Free; safe to repeat."""
+    SD = stream_dir(a.condition, a.repeat)
+    n = 0
+    for key, src, root in stream_set(cfg, cond):
+        pf = SD / "predictions" / f"{key}.json"
+        if not pf.exists():
+            continue
+        wid = src[0] if src else key
+        ds = None
+        if root:
+            ds = json.loads((EXT_ROOT / root / "windows" / "manifest.json").read_text()).get("dataset") or root
+        out = batch.run_dir_for(a.condition, a.repeat, ds)
+        pred = json.loads(pf.read_text())
+        pred["window_id"] = wid
+        write_json(out / "predictions" / f"{wid}.json", pred)
+        ans = SD / "work" / key / "answer.json"
+        if ans.exists():
+            (out / "work" / wid).mkdir(parents=True, exist_ok=True)
+            shutil.copy(ans, out / "work" / wid / "answer.json")
+        cost = sum(hscore.read_usage(u).get("cost_usd") or 0.0 for u in (SD / "usage").glob(f"{key}.*.json"))
+        write_json(out / "usage" / f"{wid}.board.json", {"cost_usd": cost})
+        if not (out / "run.json").exists():
+            write_json(out / "run.json", {"condition": "hermes-native-stream", "run_id": out.name,
+                                          "experiment": a.condition, "repeat": a.repeat, "exported_from": str(SD),
+                                          "dataset": ds, "split": "test" if ds else None,
+                                          "data_root": str(EXT_ROOT / root) if root else None})
+        n += 1
+    print(f"exported {n} predictions from {SD.name}")
+    return 0
+
+
 def freeze(a, cfg, cond) -> int:
     TRAIN_DIR = train_dir(a.condition, a.repeat)
     src = TRAIN_DIR / "home"
     dst = batch.run_dir_for(a.condition, a.repeat) / "home"
     if not (TRAIN_DIR / "usage" / f"{training_set(cfg, cond)[-1][0]}.feedback.json").exists():
         raise SystemExit("training is not finished")
+    if cond.get("native") and not (TRAIN_DIR / "curator.json").exists():
+        raise SystemExit("native condition: run `learning.py curate` before freezing")
     items = learned(src)
     scan = leak_scan(items, cfg, cond)
     if scan["test_only_hits"]:
@@ -341,7 +577,7 @@ def freeze(a, cfg, cond) -> int:
     # the feedback gateway's runtime files (socket, locks, keys, its stored feedback conversations) stay behind
     shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(
         "kanban*", "sessions", "logs", ".env", "gateway*", "*.sock", "response_store.db", "runs_idempotency.db"))
-    set_learning(dst, on=False)
+    set_learning(dst, on=False, native=bool(cond.get("native")))
     frozen = {"frozen_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "from": str(src),
               "learned_sha": digest(items), "leak_scan": scan, "soul_sha256": batch.soul_hashes(dst),
               "n_skills": sum("/skills/" in k for k in items), "n_memories": sum("/memories/" in k for k in items)}
@@ -367,7 +603,8 @@ def check(a, cfg, cond) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("action", choices=("train", "freeze", "check"))
+    ap.add_argument("action", choices=("train", "curate", "freeze", "check", "stream", "export"))
+    ap.add_argument("--max-failures", type=int, default=3)
     ap.add_argument("--config", type=Path, default=HERE / "configs" / "experiments.json")
     ap.add_argument("--condition", default=CONDITION, help="a learning condition (learning, learning_broad, ...)")
     ap.add_argument("--repeat", type=int, default=1)
@@ -376,9 +613,11 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     cfg = json.loads(a.config.read_text())
     cond = cfg["conditions"][a.condition]
+    if a.action in ("stream", "export"):
+        return {"stream": stream, "export": export}[a.action](a, cfg, cond)
     if not cond.get("learning"):
         raise SystemExit(f"{a.condition} is not a learning condition")
-    return {"train": train, "freeze": freeze, "check": check}[a.action](a, cfg, cond)
+    return {"train": train, "curate": curate, "freeze": freeze, "check": check}[a.action](a, cfg, cond)
 
 
 if __name__ == "__main__":

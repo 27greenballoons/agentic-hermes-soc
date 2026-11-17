@@ -31,7 +31,7 @@ from pathlib import Path
 
 import yaml
 
-from common import HERMES_PROFILES
+from common import HERMES_PROFILES, link_auth
 
 TOOLSETS = ["file", "memory", "skills"]
 ENV_KEYS = ("API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_PORT", "API_SERVER_KEY")
@@ -39,9 +39,10 @@ ONESHOT_SKILLS_LINE = "do not create or edit skills"  # agent/oneshot_footprint.
 QUOTA_TEXT = re.compile(r"rate-limited|usage_window|credits_exhausted|\b402\b|quota", re.I)
 
 
-def configure(home: Path) -> None:
+def configure(home: Path, extra: tuple[str, ...] = ()) -> None:
     """Gateway settings that live in config: no embedded kanban dispatcher (the runner dispatches), and the
-    API-server toolsets of every profile. Idempotent."""
+    API-server toolsets of every profile (`extra` adds to them, e.g. session_search in the native arms; once
+    added, a later call without `extra` keeps them). Idempotent."""
     path = home / "config.yaml"
     cfg = yaml.safe_load(path.read_text()) if path.exists() else {}
     cfg = cfg or {}
@@ -50,8 +51,26 @@ def configure(home: Path) -> None:
     for p in HERMES_PROFILES:
         path = home / "profiles" / p / "config.yaml"
         cfg = yaml.safe_load(path.read_text()) or {}
-        cfg.setdefault("platform_toolsets", {})["api_server"] = list(TOOLSETS)
+        have = cfg.setdefault("platform_toolsets", {}).get("api_server") or []
+        cfg["platform_toolsets"]["api_server"] = list(TOOLSETS) + [t for t in [*have, *extra]
+                                                                   if t not in TOOLSETS and t in ("session_search",)]
         path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+
+
+def wait_quiet(home: Path, profiles=HERMES_PROFILES, quiet: float = 30, timeout: float = 600, poll: float = 5,
+               clock=time.time, sleep=time.sleep) -> float:
+    """Wait until no profile's session database has been written for `quiet` seconds (or `timeout`). Hermes runs
+    its memory / skill review in the background after a turn is delivered; stopping the gateway right after the
+    reply would kill that review. Returns the seconds waited."""
+    def newest() -> float:
+        ts = [f.stat().st_mtime for p in profiles for f in (Path(home) / "profiles" / p).glob("state.db*")]
+        return max(ts, default=0.0)
+    t0 = clock()
+    while clock() - t0 < timeout:
+        if clock() - newest() >= quiet:
+            break
+        sleep(poll)
+    return clock() - t0
 
 
 def unconfigure(home: Path) -> None:
@@ -160,7 +179,7 @@ class Gateway:
         configure(self.home)
         self.port = free_port()
         self.keys = write_keys(self.home, self.port)
-        env = dict(os.environ, HERMES_HOME=str(self.home), GATEWAY_MULTIPLEX_PROFILES="true")
+        env = dict(os.environ, HERMES_HOME=str(link_auth(Path(self.home))), GATEWAY_MULTIPLEX_PROFILES="true")
         self.log.parent.mkdir(parents=True, exist_ok=True)
         with self.log.open("a") as f:
             f.write(f"\n=== {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} gateway on 127.0.0.1:{self.port}\n")
