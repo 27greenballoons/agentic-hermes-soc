@@ -1,6 +1,7 @@
-"""One-time $500 credit purchase: what runs at a given cost per window, in priority order, and what the leftover buys.
+"""One-time credit purchase (up to $500; --budget = the credit actually bought): what runs at a given cost per window, in priority order, and what the leftover buys.
 
-    python funding_plan.py --rate 0.35                  # one scenario: main stages, then backups, until $460
+    python funding_plan.py --rate 0.35                  # one scenario: main stages, then backups, until budget - $40
+    python funding_plan.py --rate 0.60 --budget 450     # the same for the credit actually bought
     python funding_plan.py --scenarios                  # bands A-G at 0.25 ... 0.85 / 1.00
     python funding_plan.py --scenarios --k 1.15 --md FUNDING_TABLE.md   # rates scaled by portal/estimate factor k
 
@@ -21,7 +22,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 EXT = Path("/data/ext_datasets")
-BUDGET, FLOOR = 500.0, 40.0
+BUDGET, FLOOR = 500.0, 40.0   # BUDGET = the most there is; the real purchase is passed as --budget
 CORE_EXT = ["cptc2018", "excytin", "ainception", "guide", "cptc2019"]
 B1_ROOTS = ["guide_t0", "guide_t66", "guide_t24"]
 B3_ROOTS = ["cptc2019r"]
@@ -105,13 +106,13 @@ def fill(its: list[dict], rate: float, budget: float) -> tuple[list[dict], float
     return rows, used, rest
 
 
-def scenario(cfg: dict, rate: float) -> dict:
+def scenario(cfg: dict, rate: float, budget: float = BUDGET) -> dict:
     its = items(cfg)
-    rows, used, rest = fill(its, rate, BUDGET - FLOOR)
-    late, used2, _ = fill(rest, rate, BUDGET - used)
+    rows, used, rest = fill(its, rate, budget - FLOOR)
+    late, used2, _ = fill(rest, rate, budget - used)
     n_main = sum(1 for x in its if x["tier"] == "main")
     return {"rate": rate, "rows": rows, "late": late, "used": used, "late_used": used2,
-            "unspent": BUDGET - used - used2,
+            "unspent": budget - used - used2,
             "main_complete": sum(1 for r in rows if r["tier"] == "main" and not r["partial"]) == n_main}
 
 
@@ -140,15 +141,27 @@ def band(rate: float) -> str:
     return "G"
 
 
+def recorded_purchase() -> float:
+    """The purchase spend.py recorded after buying (spend.MARK), else the $500 maximum."""
+    try:
+        import spend
+        return float(json.loads(spend.MARK.read_text())["purchased"])
+    except Exception:
+        return BUDGET
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--rate", type=float, default=0.35, help="Hermes-estimated $/window measured in stage 0")
     ap.add_argument("--k", type=float, default=1.0, help="portal charge / Hermes estimate (spend.py)")
+    ap.add_argument("--budget", type=float, default=None,
+                    help="credit bought, $ (default: the recorded purchase if spend.py has one, else $500)")
     ap.add_argument("--scenarios", action="store_true")
     ap.add_argument("--md", type=Path)
     a = ap.parse_args(argv)
     cfg = json.loads((HERE / "configs" / "experiments.json").read_text())
-    lines = [f"$500 once; $40 floor kept until 2026-11-18; rates x k = {a.k:.2f}. Windows per item:", "",
+    budget = a.budget if a.budget is not None else recorded_purchase()
+    lines = [f"${budget:.0f} once; $40 floor kept until 2026-11-18; rates x k = {a.k:.2f}. Windows per item:", "",
              "| Item | Units (windows) | Total windows |", "|---|---|---|"]
     for it in items(cfg):
         lines.append(f"| {it['name']} | {', '.join(f'{l} {w:.0f}' for l, w in it['units'])} | "
@@ -157,7 +170,7 @@ def main(argv=None) -> int:
     lines += ["", "| Band | $/window | Main stages bought | Backups bought (by 11-18) | Bought with the floor (from 11-18) | "
               "$ by 11-18 | $ floor | $ unspent | Core (S1-S5) by 11-18? |", "|---|---|---|---|---|---|---|---|---|"]
     for r in rates:
-        s = scenario(cfg, r * a.k)
+        s = scenario(cfg, r * a.k, budget)
         lines.append(f"| {band(r * a.k)} " + describe(s))
     out = "\n".join(lines) + "\n"
     print(out)

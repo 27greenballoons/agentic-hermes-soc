@@ -3,7 +3,7 @@ and how the estimates compare with what the Nous Portal actually charged.
 
     python spend.py                          # per-run and total estimated spend
     python spend.py --portal                 # + read the portal balance (read-only account call, no inference)
-    python spend.py --mark-purchase 500      # once, right after buying: records the balance and the estimate so far
+    python spend.py --mark-purchase <credit bought>  # once, right after buying (the autopilot does this itself)
     python spend.py --portal --next 30       # + say whether a stage with a $30 high estimate may start
 
 k = (portal balance at purchase - balance now) / (estimated spend now - estimated spend at purchase). Multiply

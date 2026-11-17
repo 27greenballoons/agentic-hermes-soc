@@ -1,4 +1,6 @@
-"""Unattended runner for the one-time $500 plan (FUNDING_PLAN.md): runs without any Claude session.
+"""Unattended runner for the one-time credit purchase (up to $500; FUNDING_PLAN.md): runs without any Claude session.
+It plans from the live portal balance, so it adapts to whatever was bought (non-core stages that no longer fit are
+skipped, first fit; core 1-5 waits). See the money rule in next_stage.
 
 Cron starts it every 15 minutes under `flock -n`, so exactly one copy runs; a running copy loops until there is
 nothing left to do, and a crashed or rebooted one is restarted by the next tick and resumes (every stage is
@@ -440,7 +442,7 @@ def stage0_text(rep: dict, ok: bool, why: str) -> str:
     return (f"stage 0 (v3 dev check) finished: {rep['windows']}/10 windows, ${rep['spent']:.2f} "
             f"(${rep['rate']}/window). Revision rounds on {rep['windows_with_revisions']} windows; raw-alert reads "
             f"{rep['raw_alert_reads']}; dev F1 {rep['f1_by_dataset']}. "
-            + ("Ready: buy the $500 of credits and turn on 'Keep going on credits'; the autopilot starts on its own."
+            + ("Ready: buy the credits (up to $500) and turn on 'Keep going on credits'; the autopilot starts on its own."
                if ok else f"HOLD: {why}. Create runs/autopilot/GO to continue anyway.")
             + " Details: runs/autopilot/STAGE0_REPORT.md")
 

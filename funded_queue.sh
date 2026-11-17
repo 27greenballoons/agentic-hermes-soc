@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Funded runs for the one-time $500 purchase, one stage at a time (FUNDING_PLAN.md). Prints the commands unless
+# Funded runs for the one-time credit purchase (up to $500), one stage at a time (FUNDING_PLAN.md). Prints the commands unless
 # --execute is given and never moves to the next stage by itself. Every command has its own cap (~1.25x its high
 # estimate). With --execute, each backup stage first asks spend.py whether the portal balance allows it (high x1.4,
 # keeping the $40 floor until 11-18; add --floor-released from then). A quota stop (exit 5) or any failure ends the

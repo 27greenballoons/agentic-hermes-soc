@@ -148,8 +148,8 @@ class Band(unittest.TestCase):
 class Simulation(unittest.TestCase):
     """Run both lanes to the end with the real window counts: spend never passes $500, the core always finishes."""
 
-    def simulate(self, rate):
-        st, bal, t = fresh(), 500.0, T0
+    def simulate(self, rate, budget=500.0):
+        st, bal, t = fresh(), budget, T0
         spent = 0.0
         for _ in range(200):
             progressed = False
@@ -183,6 +183,15 @@ class Simulation(unittest.TestCase):
         self.assertIn("B2", st["done"])  # cheap scenario: backups run
         st, _ = self.simulate(0.62)      # the likely test-window rate: every Hermes arm still runs
         self.assertTrue({"6a", "6b", "7"} <= set(st["done"]), st["done"])
+
+    def test_purchase_under_500(self):
+        """The real purchase is under $500: the plan adapts to the balance, never overspends, core still finishes."""
+        for budget in (475.0, 450.0, 425.0):
+            for rate in (0.55, 0.60):
+                st, spent = self.simulate(rate, budget)
+                self.assertLessEqual(spent, budget, (budget, rate))
+                self.assertTrue({"1", "2", "3", "4", "5"} <= set(st["done"]), (budget, rate, st["done"]))
+                self.assertTrue({"6a", "6b"} <= set(st["done"]), (budget, rate, st["done"]))
 
 
 class FakeProc:
