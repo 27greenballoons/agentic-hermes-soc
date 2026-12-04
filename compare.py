@@ -45,8 +45,8 @@ def window_value(cond: dict, w: str, metric: str, warnings: list) -> float | Non
     for d, rep in zip(cond["dirs"], cond["reps"]):
         r = rep.get(w)
         if r is None:
-            if metric == "f1":
-                warnings.append(f"{Path(d).name}: no prediction for {w}; scored F1 0")
+            if metric in hscore.ZERO_IF_MISSING:
+                warnings.append(f"{Path(d).name}: no prediction for {w}; scored {metric} 0")
                 vals.append(0.0)
             continue
         if r[metric] is not None:
@@ -141,7 +141,7 @@ def main(argv=None) -> int:
     ap.add_argument("--against", nargs="+", required=True)
     ap.add_argument("--split", required=True, choices=("dev", "test"))
     ap.add_argument("--windows", help="a window list name from the config (e.g. test_windows) or a comma list")
-    ap.add_argument("--metric", default="f1", choices=["precision", "recall", "f1", "purity", "fcr", "recovery"])
+    ap.add_argument("--metric", default="f1", choices=hscore.COMPARE_METRICS)
     ap.add_argument("--equivalence", type=float, help="margin: verdict is equivalence (H2) instead of superiority")
     ap.add_argument("--by-overlap", action="store_true", help="also split by dev/test campaign overlap (H5)")
     ap.add_argument("--md", type=Path)

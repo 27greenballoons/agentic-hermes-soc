@@ -146,7 +146,33 @@ def make_fresh_home(home: Path, source: Path = Path.home() / ".hermes") -> Path:
             shutil.copy(source / "profiles" / p / f, home / "profiles" / p / f)
     shutil.copy(source / "config.yaml", home / "config.yaml")
     link_auth(home, source)
+    apply_trace(home)
     return home
+
+
+TRACE_EVENTS = ("post_api_request", "api_request_error", "post_auxiliary_call", "post_tool_call", "on_skill_lifecycle")
+
+
+def apply_trace(home: Path) -> None:
+    """Install tools/trace_hook.py as a shell hook in every profile of a run home, so each model call, failed
+    attempt, side call (e.g. context compression), tool call and skill event leaves one accounting line in
+    <home>/profiles/<role>/trace/calls.jsonl (read by trace_stats.py). Observer events only: Hermes ignores their
+    output, so tracing cannot change agent behaviour. hooks_auto_accept is set in the run home's profile config
+    only (the consent allowlist is written inside the run home, never ~/.hermes). Idempotent."""
+    import yaml
+    cmd = f"/usr/bin/python3 -I {(HERE / 'tools' / 'trace_hook.py').resolve()}"
+    for profile in HERMES_PROFILES:
+        path = home / "profiles" / profile / "config.yaml"
+        if not path.exists():
+            continue
+        cfg = yaml.safe_load(path.read_text()) or {}
+        hooks = cfg.get("hooks") or {}
+        for ev in TRACE_EVENTS:
+            entries = [e for e in (hooks.get(ev) or []) if "trace_hook.py" not in str(e.get("command", ""))]
+            hooks[ev] = entries + [{"command": cmd, "timeout": 10}]
+        cfg["hooks"] = hooks
+        cfg["hooks_auto_accept"] = True
+        path.write_text(yaml.safe_dump(cfg, sort_keys=False))
 
 
 def link_auth(home: Path, source: Path = Path.home() / ".hermes") -> Path:

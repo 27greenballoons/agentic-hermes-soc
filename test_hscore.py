@@ -53,7 +53,13 @@ class T(unittest.TestCase):
 
     def test_citations(self):
         a = {"groups": [{"rationale": "see aaaaaaaaaaaaaaaa and bbbbbbbbbbbbbbbb"}]}
-        self.assertEqual(citation_check(a, {"aaaaaaaaaaaaaaaa"}), {"cited": 2, "invalid": 1})
+        self.assertEqual(citation_check(a, {"aaaaaaaaaaaaaaaa"}), {"cited": 2, "invalid": 1, "misplaced": 0})
+
+    def test_citation_in_other_group_is_misplaced(self):
+        x, y = "a" * 16, "b" * 16
+        a = {"groups": [{"group_id": "g1", "event_ids": [x], "rationale": f"{x} then {y}"},
+                        {"group_id": "g2", "event_ids": [y], "rationale": ""}]}
+        self.assertEqual(citation_check(a, {x, y}), {"cited": 2, "invalid": 0, "misplaced": 1})
 
     def test_compare_sign(self):
         mk = lambda n, v: {"run": n, "per_window": {f"w{i}": {"f1": x} for i, x in enumerate(v)}}
@@ -99,4 +105,59 @@ class More(unittest.TestCase):
             self.assertEqual(dataset_of(w), "cptc2018")
 
 
-unittest.main()
+class Secondary(unittest.TestCase):
+    """Secondary metrics added 2026-12-03 (hscore docstring), hand-computed."""
+
+    def test_precision_splits_into_fcr_and_noise(self):
+        for groups in (("abd", "cef"), ("abcf",), ("abc", "de"), ("abcdef",), ("af", "bd", "ce")):
+            r = score_window(pred(*groups), IDS, LAB)
+            self.assertAlmostEqual(r["precision"] + r["fcr"] + r["noise_rate"], 1.0, msg=groups)
+
+    def test_worked_example(self):
+        # {A1,A2,A3}, {B1,B2,noise}: pair F1 0.8 (doc example)
+        r = score_window(pred("abc", "def"), IDS, LAB)
+        self.assertAlmostEqual(r["f1"], 0.8)
+        self.assertAlmostEqual(r["noise_rate"], 2 / 6)
+        self.assertAlmostEqual(r["bcubed_precision"], (3 + 0.5 + 0.5 + 0) / 6)
+        self.assertAlmostEqual(r["bcubed_recall"], 1.0)
+        self.assertAlmostEqual(r["bcubed_f1"], 0.8)
+        self.assertAlmostEqual(r["campaign_f1"], (1.0 + 2 * 2 / (3 + 2)) / 2)
+        self.assertAlmostEqual(r["dominance"], 3 / 4)
+
+    def test_big_campaign_hides_a_missed_small_one(self):
+        ids = [f"A{i}" for i in range(20)] + [f"B{i}" for i in range(4)]
+        lab = {e: "c1" if e[0] == "A" else "c2" for e in ids}
+        r = score_window(pred(ids[:20], *[[e] for e in ids[20:]]), ids, lab)
+        self.assertAlmostEqual(r["f1"], 2 * 190 / 196 / (1 + 190 / 196))   # 0.984: pairs hide the miss
+        self.assertAlmostEqual(r["bcubed_f1"], 2 * (20 / 24) / (1 + 20 / 24))  # 0.909
+        self.assertAlmostEqual(r["campaign_f1"], (1.0 + 2 / 5) / 2)        # 0.70: the miss counts fully
+        self.assertAlmostEqual(r["dominance"], 190 / 196)
+
+    def test_perfect_and_empty(self):
+        r = score_window(pred("abc", "de"), IDS, LAB)
+        for m in ("bcubed_precision", "bcubed_recall", "bcubed_f1", "campaign_f1"):
+            self.assertEqual(r[m], 1.0)
+        self.assertEqual(r["noise_rate"], 0.0)
+        r = score_window(pred(), IDS, LAB)
+        self.assertEqual(r["bcubed_f1"], 0.0)
+        self.assertEqual(r["campaign_f1"], 0.0)
+        self.assertIsNone(r["bcubed_precision"])
+        self.assertIsNone(r["noise_rate"])
+
+    def test_background_only_group(self):
+        lab = dict(LAB, e="background")  # c1 = abc, c2 = d only, noise e f
+        r = score_window(pred("abc", "ef"), IDS, lab)
+        self.assertAlmostEqual(r["bcubed_precision"], 3 / 5)   # e and f each score 0
+        self.assertAlmostEqual(r["bcubed_recall"], 1.0)        # d's campaign has 1 event: not counted
+        self.assertAlmostEqual(r["campaign_f1"], (1.0 + 0.0) / 2)
+        self.assertAlmostEqual(r["noise_rate"], 1 / 4)
+
+    def test_no_campaign_window(self):
+        lab = {e: "background" for e in IDS}
+        r = score_window(pred("ab"), IDS, lab)
+        for m in ("f1", "bcubed_f1", "campaign_f1", "dominance"):
+            self.assertIsNone(r[m])
+
+
+if __name__ == "__main__":
+    unittest.main()

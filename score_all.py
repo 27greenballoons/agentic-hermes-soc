@@ -13,8 +13,8 @@ from pathlib import Path
 import hscore
 from common import HERE
 
-COLS = ["run", "split", "condition", "n_windows", "f1", "precision", "recall", "purity", "fcr", "recovery",
-        "ece", "cost_total_usd", "cost_per_window_usd"]
+METRIC_COLS = ["f1", "precision", "recall", "purity", "fcr", "recovery", "noise_rate", "bcubed_f1", "campaign_f1"]
+COLS = ["run", "split", "condition", "n_windows", *METRIC_COLS, "ece", "cost_total_usd", "cost_per_window_usd"]
 
 
 def main(argv=None) -> int:
@@ -34,10 +34,15 @@ def main(argv=None) -> int:
             print(f"skip {rd.name}: {e}")
             continue
         (rd / "scores.json").write_text(json.dumps(r, indent=1))
+        if (rd / "board").is_dir() and (rd / "home").is_dir():  # agent runs: context window and API behaviour
+            try:
+                import trace_stats
+                (rd / "trace_stats.json").write_text(json.dumps(trace_stats.stats(rd), indent=1, default=str))
+            except Exception as e:  # never let a stats problem block scoring
+                print(f"trace stats skipped for {rd.name}: {e}")
         s = r["summary"]
         rows.append({"run": rd.name, "split": split, "condition": info.get("condition", ""),
-                     "n_windows": r["n_windows"], **{m: s[m]["mean"] for m in
-                     ("f1", "precision", "recall", "purity", "fcr", "recovery")},
+                     "n_windows": r["n_windows"], **{m: s[m]["mean"] for m in METRIC_COLS},
                      "ece": r["calibration"]["ece"],
                      "cost_total_usd": r.get("cost", {}).get("total_usd"),
                      "cost_per_window_usd": r.get("cost", {}).get("per_window_usd")})

@@ -27,5 +27,16 @@ check 1  python3 learning.py train --condition learning_native --repeat 9 --exec
 check 5  python3 learning.py stream --condition native_stream --repeat 9 --execute --cap-usd 0.01
 check 6a python3 batch.py D_tools --repeat 9 --windows dev-001 --execute --cap-usd 1.5
 check 6b python3 batch.py D_selfdirected --repeat 9 --windows dev-001 --execute --cap-usd 1.5 --timeout 2400
-[ $RUN = 1 ] && echo "review the output above (cost reported, prediction written, no 402s), then touch runs/autopilot/OK_<stage>"
+# per-call trace (tools/trace_hook.py, added 2026-12-03): every live check must leave trace lines, or context-window
+# tracking is silently off for the paid runs. Lists each repeat-9 run home's trace line count per role.
+if [ $RUN = 1 ]; then
+  for h in runs/*-r9/home runs/*-r9*/home; do
+    [ -d "$h/profiles" ] || continue
+    for r in lead analyst correlator; do
+      n=$(cat "$h/profiles/$r/trace/calls.jsonl" 2>/dev/null | wc -l)
+      echo "trace $h $r: $n lines$([ "$n" = 0 ] && echo '  <-- NO TRACE: do not start paid runs until fixed')" | tee -a "$LOG"
+    done
+  done
+fi
+[ $RUN = 1 ] && echo "review the output above (cost reported, prediction written, no 402s, trace lines > 0), then touch runs/autopilot/OK_<stage>"
 exit 0
