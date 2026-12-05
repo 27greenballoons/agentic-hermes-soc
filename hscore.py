@@ -247,6 +247,11 @@ def usage_from_obj(d) -> dict:
 
     walk(d)
     cost = next((flat[k] for k in ("cost_usd", "total_cost", "cost", "estimated_cost") if k in flat), None)
+    if cost is None and isinstance(d, dict):  # Hermes' own session usage file (lead mode, 2026-12-05): the
+        tot = d.get("total_including_auxiliary")  # flat walk would add the nested auxiliary copies twice
+        v = tot.get("estimated_cost_usd") if isinstance(tot, dict) else None
+        v = d.get("estimated_cost_usd") if v is None else v
+        cost = v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
     toks = {k: int(v) for k, v in flat.items() if "token" in k}
     return {"cost_usd": cost, "tokens": toks}
 

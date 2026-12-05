@@ -82,7 +82,7 @@ class NextStage(unittest.TestCase):
         late = dt.datetime(2026, 11, 18, 1, 0, tzinfo=dt.timezone.utc)
         self.assertEqual(nxt(st, "L", late, 20)[0], "1")  # floor released: 20 >= 10
         self.assertIsNone(nxt(st, "L", T0, 20)[0])        # before: 20 - 40 < 10
-        end = dt.datetime(2026, 11, 24, 0, 0, tzinfo=dt.timezone.utc)
+        end = ap.LAST_START
         self.assertIsNone(nxt(fresh(), "L", end, 500)[0])
 
     def test_promote_b5(self):
@@ -222,6 +222,9 @@ class StateMachine(unittest.TestCase):
         ap.stage0_report = lambda: {"windows": 10, "spent": 3.5, "cost_complete": True, "rate": 0.35,
                                     "windows_with_revisions": 0, "raw_alert_reads": 12, "f1_by_dataset": {}}
         ap.notify = lambda m: self.msgs.append(m)
+        self.plain_saved = (ap.plain.send, ap.plain.AP, ap.plain._ledger, ap.plain._mark)
+        ap.plain.send = lambda m: self.msgs.append(m)   # never reach the real Telegram bot from a test
+        ap.plain.AP, ap.plain._ledger, ap.plain._mark = self.tmp, (lambda: {}), (lambda: {})
         ap.write_stage0_report = lambda rep: None
         ap.recut_rate = lambda st: 0.35
         ap.live_ok = lambda s: s != "5"   # the stream's live check has not been done yet
@@ -229,6 +232,7 @@ class StateMachine(unittest.TestCase):
     def tearDown(self):
         for k, v in self.saved.items():
             setattr(ap, k, v)
+        ap.plain.send, ap.plain.AP, ap.plain._ledger, ap.plain._mark = self.plain_saved
         import shutil
         shutil.rmtree(self.tmp)
 
@@ -297,6 +301,38 @@ class StateMachine(unittest.TestCase):
         finally:
             spend.MARK = spend_mark
         self.assertEqual(st["phase"], "run")
+
+
+class PlanBalance(unittest.TestCase):
+    """2026-12-05: auto refill up to a total budget; the plan uses budget - spend, not the portal balance."""
+
+    def setUp(self):
+        import json, tempfile
+        from pathlib import Path
+        from unittest import mock
+        import spend
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mark = Path(self.tmp.name) / "mark.json"
+        self.json = json
+        self.p = [mock.patch.object(spend, "MARK", self.mark),
+                  mock.patch.object(spend, "ledger", lambda: {"a": 8.35, "b": 50.0})]
+        for x in self.p:
+            x.start()
+
+    def tearDown(self):
+        for x in self.p:
+            x.stop()
+        self.tmp.cleanup()
+
+    def test_budget_minus_spend(self):
+        self.mark.write_text(self.json.dumps({"balance": 200, "estimated": 8.35, "purchased": 200, "budget": 475}))
+        self.assertAlmostEqual(ap.plan_balance({}, 30.0), 475 - 50 * 1.10)
+        self.assertAlmostEqual(ap.plan_balance({"k": 1.3}, 30.0), 475 - 50 * 1.3 * 1.10)
+        self.assertAlmostEqual(ap.plan_balance({"k": 0.8}, 30.0), 475 - 50 * 1.10)  # k < 1 never loosens it
+
+    def test_no_budget_uses_portal(self):
+        self.mark.write_text(self.json.dumps({"balance": 200, "estimated": 8.35, "purchased": 200}))
+        self.assertEqual(ap.plan_balance({}, 123.0), 123.0)
 
 
 if __name__ == "__main__":

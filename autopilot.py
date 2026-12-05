@@ -19,7 +19,7 @@ Phases (state in runs/autopilot/state.json):
               runs/autopilot/OK_<stage>, created after its one-window live check. A stage starts only if the portal balance covers its high
               estimate x1.4 plus what running stages and every unfinished main stage still reserve, plus the $40
               floor until 2026-11-18. Backups that do not fit are skipped (first fit). Main stages are never skipped:
-              if one cannot be afforded the lane holds and says so. No stage starts after 2026-11-24.
+              if one cannot be afforded the lane holds and says so. No stage starts after LAST_START (2026-12-08 12:00 UTC).
               If stage 0 showed no revision rounds, B5 (forced-revision Lead) is moved to the front of the backups.
 
 Control files in runs/autopilot/: PAUSE (finish running stages, start nothing new), GO (release a hold),
@@ -42,11 +42,13 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import plain_updates as plain  # noqa: E402
 AP = HERE / "runs" / "autopilot"
 STATE = AP / "state.json"
 STAGE0_AT = dt.datetime(2026, 11, 11, 17, 35, tzinfo=dt.timezone.utc)
 FLOOR_FROM = dt.datetime(2026, 11, 18, 0, 0, tzinfo=dt.timezone.utc)
-LAST_START = dt.datetime(2026, 11, 24, 0, 0, tzinfo=dt.timezone.utc)
+LAST_START = dt.datetime(2026, 12, 8, 12, 0, tzinfo=dt.timezone.utc)  # due 12-09 (moved from 11-24 on 12-05)
 FLOOR = 40.0
 MIN_PURCHASE = 50.0          # purchased credit above this means the user bought
 BAND_G = 0.85                # $/window above which the v4 core (1-5, 532 windows) no longer fits: hold
@@ -87,6 +89,11 @@ def log(msg: str) -> None:
     print(line, flush=True)
     with (AP / "autopilot.log").open("a") as f:
         f.write(line + "\n")
+
+
+def _portal_total() -> float | None:
+    p = portal()
+    return float(p["total_usable_credits"]) if p and p.get("total_usable_credits") is not None else None
 
 
 def notify(msg: str) -> None:
@@ -235,7 +242,7 @@ def next_stage(st: dict, lane: str, t: dt.datetime, balance: float, rate: float,
     that does not fit now waits if it could fit once the floor is released and the stages ahead have started or
     been skipped; it is skipped only if it cannot fit even then (first fit), so smaller later stages get the rest."""
     if t >= LAST_START:
-        return None, "past the last start date (2026-11-24)"
+        return None, f"past the last start date ({LAST_START:%Y-%m-%d %H:%M} UTC)"
     finished = set(st["done"]) | set(st["skipped"]) | set(st["failed"])
     running = set(st["running"])
     pr = priority(st)
@@ -365,17 +372,24 @@ def step(st: dict, procs: dict) -> bool:
         st["running"].pop(s, None)
         if rc == 0:
             st["done"].append(s)
-            notify(f"stage {s} done.")
+            log(f"stage {s} done")
+            plain.send(plain.finished(st, s, _portal_total()))
         elif rc == 5:
             st["quota_wait_until"] = (t + dt.timedelta(minutes=30)).isoformat()
-            once_notify(st, f"quota:{t:%m-%d}", "a stage hit the provider quota with credits present: turn on "
-                        "'Keep going on credits' in the Nous Portal (Usage/Billing). Retrying every 30 minutes.")
+            log(f"stage {s}: provider quota (exit 5); retrying every 30 minutes")
+            if f"quota:{t:%m-%d}" not in st["notified"]:
+                st["notified"].append(f"quota:{t:%m-%d}")
+                plain.send(plain.quota(_portal_total()))
         elif rc == 3:
             st["skipped"].append(s)
             log(f"stage {s}: balance check refused it; skipped")
         else:
             st["failed"].append(s)
-            notify(f"stage {s} FAILED (exit {rc}); see runs/autopilot/stage_{s}.log. Continuing with the other lane.")
+            log(f"stage {s} FAILED (exit {rc}); see runs/autopilot/stage_{s}.log")
+            plain.send(plain.failed(st, s, rc, _portal_total()))
+    if plain.digest_due(st, t):
+        st["last_digest"] = t.isoformat()
+        plain.send(plain.digest(st, stage_windows, _portal_total(), (AP / "PAUSE").exists()))
     if (AP / "PAUSE").exists():
         return bool(procs)
     qw = st.get("quota_wait_until")
@@ -390,14 +404,16 @@ def step(st: dict, procs: dict) -> bool:
         p = portal(max_age=0 if not procs else 300)
         if not p:
             return True
-        s, why = next_stage(st, lane, t, float(p["total_usable_credits"]), rate)
+        s, why = next_stage(st, lane, t, plan_balance(st, float(p["total_usable_credits"])), rate)
         if why == "lane finished":
             st["lane_done"].append(lane)
             log(f"lane {lane} finished")
         if s:
+            plain.begin(st, s)
             procs[s] = run_stage(s, t >= FLOOR_FROM, rate)
             st["running"][s] = {"since": t.isoformat(), "lane": lane, "reserve": stage_high(s, rate)}
             log(f"lane {lane}: {why}")
+            plain.send(plain.started(s, stage_windows(s), rate, stage_high(s, rate), _portal_total()))
         elif why.startswith("core stage"):
             once_notify(st, f"mainhold:{lane}:{why[:20]}", why)
         elif "live check" in why:
@@ -409,6 +425,25 @@ def step(st: dict, procs: dict) -> bool:
                     f"skipped {sorted(st['skipped'])}, failed {sorted(st['failed'])}. Next: funded_queue.sh analyze.")
         return False
     return True
+
+
+BUDGET_MARGIN = 1.10  # spend since the purchase mark is counted at max(k, 1) x this, so Hermes' estimates can be 10% low
+
+
+def plan_balance(st: dict, portal_total: float) -> float:
+    """Money the plan may still use. With a total budget in spend_purchase.json ("budget", set 2026-12-05 because
+    the account auto-refills up to it), it is the budget minus the spend since the purchase mark (Hermes estimates
+    x max(k, 1) x BUDGET_MARGIN), whatever the portal shows at the moment; without one, the live portal balance."""
+    try:
+        import spend
+        m = json.loads(spend.MARK.read_text()) if spend.MARK.exists() else {}
+    except (OSError, ValueError):
+        m = {}
+    if not m.get("budget"):
+        return portal_total
+    est = sum(v for v in spend.ledger().values() if v == v)
+    spent = max(0.0, est - m["estimated"]) * max(st.get("k") or 1.0, 1.0) * BUDGET_MARGIN
+    return float(m["budget"]) - spent
 
 
 def recut_rate(st: dict) -> float:
@@ -423,7 +458,10 @@ def recut_rate(st: dict) -> float:
         if spend.MARK.exists():
             est = sum(v for v in spend.ledger().values() if v == v)
             p = portal()
-            if p:
+            mark = json.loads(spend.MARK.read_text())
+            if p and float(p["total_usable_credits"]) > mark["balance"] + 0.01:
+                st["refilled"] = True  # an auto refill raised the balance: portal deltas no longer measure k
+            if p and not st.get("refilled"):
                 kk = spend.k_factor(json.loads(spend.MARK.read_text()), float(p["total_usable_credits"]), est)
                 if kk and (est - json.loads(spend.MARK.read_text())["estimated"]) >= 20:
                     if not k or abs(kk - k) > 0.05:

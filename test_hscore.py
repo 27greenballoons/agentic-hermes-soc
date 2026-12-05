@@ -1,5 +1,5 @@
 import math, unittest
-from hscore import score_window, calibration, citation_check, compare
+from hscore import score_window, calibration, citation_check, compare, usage_from_obj
 
 IDS = list("abcdef")
 LAB = {"a": "c1", "b": "c1", "c": "c1", "d": "c2", "e": "c2", "f": "background"}
@@ -158,6 +158,16 @@ class Secondary(unittest.TestCase):
         for m in ("f1", "bcubed_f1", "campaign_f1", "dominance"):
             self.assertIsNone(r[m])
 
+
+
+class LeadUsageCost(unittest.TestCase):
+    def test_hermes_session_usage_counts_total_once(self):
+        d = {"estimated_cost_usd": 0.114, "auxiliary": {"estimated_cost_usd": 0.002,
+             "by_task": {"t": {"estimated_cost_usd": 0.002}}},
+             "total_including_auxiliary": {"estimated_cost_usd": 0.116}, "input_tokens": 18}
+        self.assertAlmostEqual(usage_from_obj(d)["cost_usd"], 0.116)
+        self.assertAlmostEqual(usage_from_obj({"estimated_cost_usd": 0.2})["cost_usd"], 0.2)
+        self.assertAlmostEqual(usage_from_obj({"cost_usd": 0.3, "estimated_cost_usd": 9})["cost_usd"], 0.3)
 
 if __name__ == "__main__":
     unittest.main()
