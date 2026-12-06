@@ -248,6 +248,14 @@ class Learning(unittest.TestCase):
         self.assertIn("b", r["dev_identifier_hits"])
         self.assertNotIn("c", r["test_only_hits"])
 
+    def test_leak_scan_tokens(self):
+        test_ev = read_window("test-001", "test")[0]["event_id"]
+        r = learning.leak_scan({"contraction": "don't leave them, won't merge, it's fine",
+                                "end_of_sentence": f"saw {test_ev}.", "possessive": f"{test_ev}'s parent"}, CFG)
+        self.assertNotIn("contraction", r["test_only_hits"])
+        self.assertIn("end_of_sentence", r["test_only_hits"])
+        self.assertIn("possessive", r["test_only_hits"])
+
     def test_feedback_from_a_saved_dev_answer(self):
         run = self.tmp / "run"
         work = run / "work" / "dev-001"

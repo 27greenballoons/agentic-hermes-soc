@@ -302,7 +302,17 @@ def leak_scan(items: dict, cfg: dict, cond: dict | None = None) -> dict:
     train = [(src[0], src[1]) if src else (k, DATA_DIR) for k, src in training_set(cfg, cond or {})]
     seen = identifiers(sorted(set(train)), "dev")
     test_only = identifiers(test_pairs(cfg), "test") - seen
-    tok = lambda text: set(re.findall(r"[A-Za-z0-9_.:\-]{3,}", text))
+    def tok(text: str) -> set[str]:
+        # apostrophes stay inside a word, so a contraction ("don't") is not read as an identifier ("don");
+        # sentence punctuation around a token is dropped, so "10.1.2.3." still matches the IP
+        out = set()
+        for w in re.findall(r"[A-Za-z0-9_.:'\-]{3,}", text):
+            w = w.strip("'.:")
+            if w.endswith("'s"):
+                w = w[:-2]
+            if len(w) >= 3:
+                out.add(w)
+        return out
     leaks, dev_specific = defaultdict(list), defaultdict(list)
     for k, text in items.items():
         t = tok(text)

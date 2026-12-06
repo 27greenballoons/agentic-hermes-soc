@@ -94,7 +94,44 @@ def _log_dirs(stage: str, offset: int) -> set[str]:
             text = fh.read().decode("utf-8", "replace")
     except OSError:
         return set()
-    return {m for m in re.findall(r"runs/([A-Za-z0-9_.-]+)", text) if (HERE / "runs" / m).is_dir()} - {"autopilot"}
+    named = set(re.findall(r"runs/([A-Za-z0-9_.-]+)", text)) | _command_dirs(text)
+    return {m for m in named if (HERE / "runs" / m).is_dir()} - {"autopilot"}
+
+
+def _command_dirs(text: str) -> set[str]:
+    """Run folders the stage's commands write to ("+ python3 batch.py C --repeat R ..."), so a run that prints
+    its folder only at the end (learning.py stream) or not yet (a batch in progress) is still counted."""
+    out = set()
+    runs = HERE / "runs"
+    for line in text.splitlines():
+        if not line.startswith("+ python3 "):
+            continue
+        rep = re.search(r"--repeat (\d+)", line)
+        if not rep:
+            continue
+        r = rep.group(1)
+        m = re.match(r"\+ python3 learning\.py (train|stream|freeze) --condition (\S+)", line)
+        if m:
+            kind, c = m.groups()
+            out.add({"train": f"{c}-train-r{r}", "stream": f"{c}-stream-r{r}", "freeze": f"{c}-r{r}"}[kind])
+            continue
+        m = re.match(r"\+ python3 batch\.py (\S+)", line)
+        if not m:
+            continue
+        c = m.group(1)
+        root = re.search(r"--data-root (\S+)", line)
+        if not root:
+            out.add(f"{c}-r{r}")
+            continue
+        d = root.group(1).rstrip("/")
+        for cand in runs.glob(f"{c}-*-r{r}"):  # the dataset part of the name comes from the root's manifest
+            try:
+                dr = json.loads((cand / "run.json").read_text()).get("data_root") or ""
+            except (OSError, ValueError):
+                continue
+            if dr.rstrip("/").split("/")[-1] == d.split("/")[-1] or dr.rstrip("/") == d:
+                out.add(cand.name)
+    return out
 
 
 def begin(st: dict, stage: str) -> None:

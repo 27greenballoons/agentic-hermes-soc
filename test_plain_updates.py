@@ -35,6 +35,21 @@ class Plain(unittest.TestCase):
         self.assertIn("about $3.00", pu.finished(st, "2", 190.0))
         self.assertIn("$5.00 spent of the $475 budget", pu.money(None))
 
+    def test_folders_found_from_commands_before_they_are_printed(self):
+        runs = self.tmp / "runs"
+        for d in ("native_stream-stream-r1", "H1_main-r2", "H1_main-cptc2018-r1", "H1_main-other-r1"):
+            (runs / d / "predictions").mkdir(parents=True)
+        (runs / "H1_main-cptc2018-r1" / "run.json").write_text('{"data_root": "/data/ext_datasets/cptc2018"}')
+        (runs / "H1_main-other-r1" / "run.json").write_text('{"data_root": "/data/ext_datasets/other"}')
+        (pu.AP / "stage_5.log").write_text(
+            "+ python3 learning.py stream --condition native_stream --repeat 1 --execute --cap-usd 108.00\n"
+            "+ python3 batch.py H1_main --repeat 2 --execute --cap-usd 45.00\n"
+            "+ python3 batch.py H1_main --data-root cptc2018 --repeat 1 --execute --cap-usd 8\n"
+            "+ python3 batch.py H1_main --repeat 3 --execute\n")  # not started yet: no folder, not counted
+        (runs / "native_stream-stream-r1" / "predictions" / "w1.json").write_text("{}")
+        self.assertEqual(pu._log_dirs("5", 0), {"native_stream-stream-r1", "H1_main-r2", "H1_main-cptc2018-r1"})
+        self.assertEqual(pu.stage_cost({"stage_info": {"5": {"offset": 0, "ledger0": {}}}}, "5")[1], 1)
+
     def test_begin_keeps_first_start(self):
         st = {}
         pu.begin(st, "1")

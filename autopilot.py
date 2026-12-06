@@ -35,6 +35,7 @@ import datetime as dt
 import importlib.util
 import json
 import math
+import re
 import sqlite3
 import subprocess
 import sys
@@ -303,6 +304,56 @@ def run_stage(stage: str, floor_released: bool, rate: float = 0.35) -> subproces
     return subprocess.Popen(args, cwd=HERE, stdout=out, stderr=subprocess.STDOUT, env=env)
 
 
+class Adopted:
+    """A stage process left running by a previous autopilot copy (not our child, so no exit code): finished when
+    the pid is gone; its exit code is read from the stage log ("stopped (exit N)" since the stage's last start,
+    else 0, as funded_queue.sh prints that line on every failure)."""
+
+    def __init__(self, stage: str, pid: int):
+        self.stage, self.pid = stage, pid
+
+    def poll(self) -> int | None:
+        if live_stage_pid(self.stage) == self.pid:
+            return None
+        try:
+            text = (AP / f"stage_{self.stage}.log").read_text(errors="replace")
+        except OSError:
+            return 1
+        last = text.rsplit("start stage ", 1)[-1]
+        m = re.findall(r"^stopped \(exit (\d+)\)", last, re.M)
+        return int(m[-1]) if m else 0
+
+    def wait(self) -> int:
+        while (rc := self.poll()) is None:
+            time.sleep(POLL)
+        return rc
+
+
+def live_stage_pid(stage: str) -> int | None:
+    """pid of a running `funded_queue.sh <stage>` process, if any."""
+    for d in Path("/proc").glob("[0-9]*"):
+        try:
+            args = (d / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        for i, a in enumerate(args[:-1]):
+            if a.endswith(b"funded_queue.sh") and args[i + 1].decode(errors="replace") == stage:
+                return int(d.name)
+    return None
+
+
+def retry_requests(st: dict) -> None:
+    """runs/autopilot/RETRY_<stage>: put a failed or skipped stage back in the queue (after a fix), then the file
+    is removed. The stage resumes where it stopped."""
+    for f in sorted(AP.glob("RETRY_*")):
+        s = f.name[len("RETRY_"):]
+        for k in ("failed", "skipped"):
+            if s in st[k]:
+                st[k].remove(s)
+        f.unlink()
+        log(f"stage {s}: retry requested; back in the queue")
+
+
 def cap_scale(rate: float) -> float:
     """funded_queue.sh caps assume about $0.40/window (1.25x of it); scale them up when the measured rate is higher."""
     return max(1.0, rate / 0.40)
@@ -364,6 +415,7 @@ def step(st: dict, procs: dict) -> bool:
                "Make sure 'Keep going on credits' is on in the Nous Portal.")
         return True
     # phase run
+    retry_requests(st)
     for s, pr in list(procs.items()):
         rc = pr.poll()
         if rc is None:
@@ -518,7 +570,12 @@ def main(argv=None) -> int:
         return status()
     st = load_state()
     procs: dict = {}
-    for s in list(st["running"]):  # a previous copy died: those stages are resumable, start them again
+    for s in list(st["running"]):  # a previous copy died: adopt its stages that still run, resume the others
+        pid = live_stage_pid(s)
+        if pid:
+            procs[s] = Adopted(s, pid)
+            log(f"stage {s} is still running (pid {pid}) from the last copy; adopted")
+            continue
         log(f"stage {s} was running when the last copy stopped; it will be resumed")
         st["running"].pop(s)
     log(f"autopilot up (phase {st['phase']})")

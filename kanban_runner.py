@@ -230,6 +230,28 @@ def session_cost(home: Path, profile: str, session_id: str) -> float | None:
     return sum(vals) if vals else None
 
 
+def sessions_cost_between(home: Path, profile: str, start, end) -> float | None:
+    """Cost of the kanban sessions of one profile that started inside one attempt's [start, end] (epoch s).
+    Used for an attempt whose run record has no worker_session_id. None when the times or sessions are
+    missing, so an attempt that cannot be costed still stops the cap check."""
+    db = Path(home) / "profiles" / profile / "state.db"
+    if not db.exists() or not start or not end:
+        return None
+    import sqlite3
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        sids = [r[0] for r in con.execute("select id from sessions where source = 'kanban' and started_at "
+                                          "between ? and ?", (float(start) - 2, float(end)))]
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    if not sids:
+        return None
+    costs = [session_cost(home, profile, sid) for sid in sids]
+    return None if any(c is None for c in costs) else sum(costs)
+
+
 def home_cost(home: Path) -> float:
     """Everything Hermes recorded as spent under one home, over all profiles and sessions (cards, API-server
     turns, background reviews, curator). Used as a before/after difference by the native arms, where Hermes
@@ -260,7 +282,10 @@ def runs_cost(home: Path, runs) -> float | None:
         sid = ((r or {}).get("metadata") or {}).get("worker_session_id")
         if not sid and (r or {}).get("outcome") == "rate_limited":
             continue  # a 402 quota-wall attempt made no billed call and has no session: it cost nothing
-        c = session_cost(home, r.get("profile", ""), sid)
+        if not sid:  # e.g. a worker that exited without a terminal kanban call: find its session by time
+            c = sessions_cost_between(home, r.get("profile", ""), r.get("started_at"), r.get("ended_at"))
+        else:
+            c = session_cost(home, r.get("profile", ""), sid)
         if c is None:
             return None  # one attempt without a cost makes the card's cost unknown
         total, seen = total + c, True

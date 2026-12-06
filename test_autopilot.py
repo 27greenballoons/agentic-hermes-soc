@@ -335,5 +335,44 @@ class PlanBalance(unittest.TestCase):
         self.assertEqual(ap.plan_balance({}, 123.0), 123.0)
 
 
+class AdoptAndRetry(unittest.TestCase):
+    """A restarted autopilot adopts stage processes still running from the last copy; RETRY_<stage> re-queues."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        self.tmp = Path(tempfile.mkdtemp())
+        self.saved = (ap.AP, ap.live_stage_pid, ap.log)
+        ap.AP = self.tmp
+        ap.log = lambda m: None
+        self.live = {}
+        ap.live_stage_pid = lambda s: self.live.get(s)
+
+    def tearDown(self):
+        ap.AP, ap.live_stage_pid, ap.log = self.saved
+
+    def test_adopted_runs_until_pid_gone_then_reads_exit_from_log(self):
+        self.live["2"] = 42
+        (self.tmp / "stage_2.log").write_text("=== x start stage 2\nstopped (exit 4): old\n"
+                                              "=== y start stage 2\n+ python3 batch.py\n")
+        a = ap.Adopted("2", 42)
+        self.assertIsNone(a.poll())
+        del self.live["2"]
+        self.assertEqual(a.poll(), 0)  # the failure belongs to an earlier start
+        with (self.tmp / "stage_2.log").open("a") as f:
+            f.write("stopped (exit 4): python3 batch.py H1_main\n")
+        self.assertEqual(a.poll(), 4)
+        self.live["2"] = 43  # a new process for the same stage is not ours
+        self.assertEqual(a.poll(), 4)
+
+    def test_retry_file_requeues_failed_stage(self):
+        st = {"failed": ["1", "2"], "skipped": ["8"]}
+        (self.tmp / "RETRY_1").touch()
+        (self.tmp / "RETRY_8").touch()
+        ap.retry_requests(st)
+        self.assertEqual((st["failed"], st["skipped"]), (["2"], []))
+        self.assertEqual(list(self.tmp.glob("RETRY_*")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

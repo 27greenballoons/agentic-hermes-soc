@@ -171,6 +171,24 @@ class Cost(unittest.TestCase):
         self.assertAlmostEqual(kr.runs_cost(self.home, [wall, self.run_("s1"), wall]), 0.15)
         self.assertIsNone(kr.runs_cost(self.home, [wall]))  # nothing billed at all is still unknown
 
+    def test_attempt_without_session_id_is_costed_by_time(self):
+        import sqlite3
+        con = sqlite3.connect(self.home / "profiles" / "lead" / "state.db")
+        con.execute("create table sessions (id text, source text, started_at real)")
+        con.executemany("insert into sessions values (?,?,?)",
+                        [("s2", "kanban", 100.5), ("s1", "kanban", 50.0), ("s3", "cli", 101.0)])
+        con.commit(); con.close()
+        crashed = {"id": 3, "profile": "lead", "outcome": "crashed", "started_at": 100, "ended_at": 200,
+                   "metadata": {"exit_code": 0, "protocol_violation": True}}
+        self.assertAlmostEqual(kr.runs_cost(self.home, [crashed, self.run_("s1")]), 0.40)
+        crashed_early = dict(crashed, started_at=10, ended_at=20)  # no session in its time span: still unknown
+        self.assertIsNone(kr.runs_cost(self.home, [crashed_early, self.run_("s1")]))
+
+    def test_attempt_without_session_id_and_no_sessions_table_is_unknown(self):
+        crashed = {"id": 3, "profile": "lead", "outcome": "crashed", "started_at": 100, "ended_at": 200,
+                   "metadata": {}}
+        self.assertIsNone(kr.runs_cost(self.home, [crashed]))
+
     def test_missing_cost_stops_the_batch(self):
         import batch
         run = self.home / "run"
