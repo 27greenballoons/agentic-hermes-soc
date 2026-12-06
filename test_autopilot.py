@@ -258,10 +258,9 @@ class StateMachine(unittest.TestCase):
         self.bal = {"total_usable_credits": 500.0, "purchased_credits_remaining": 500.0}
         import spend
         spend_mark, spend.MARK = spend.MARK, self.tmp / "mark.json"
-        try:
-            ap.step(st, procs)
-        finally:
-            spend.MARK = spend_mark
+        # keep the test's own mark to the end: the real one has a budget, so planning would read the real ledger
+        self.addCleanup(setattr, spend, "MARK", spend_mark)
+        ap.step(st, procs)
         self.assertEqual(st["phase"], "run")
         self.t[0] = dt.datetime(2026, 11, 12, 12, 0, tzinfo=dt.timezone.utc)
         ap.step(st, procs)

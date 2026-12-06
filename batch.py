@@ -172,7 +172,7 @@ def main(argv=None) -> int:
             print(f"{w}: FAILED (see {log.name})")
             if failures >= a.max_failures:
                 print("too many failures; stopping")
-                return 3
+                return 6  # 3 is funded_queue.sh's balance skip
             continue
         spent, complete = run_cost(out)
         if not complete:

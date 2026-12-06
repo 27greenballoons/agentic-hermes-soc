@@ -172,9 +172,11 @@ def feedback(window_id: str, work: Path, split: str = "dev", src: tuple[str, Pat
     pred = json.loads((work.parent.parent / "predictions" / f"{window_id}.json").read_text())
     sc = hscore.score_window(pred, ids, labels)
     final = json.loads((work / kr.FINAL).read_text())
+    def num(x) -> str:  # a window with no predicted pairs has no precision (None)
+        return "n/a" if x is None else f"{x:.2f}"
     lines = [f"Analyst review of window {window_id} (scored against the labels).",
-             f"Pairwise F1 {sc['f1']:.2f} (precision {sc['precision']:.2f}, recall {sc['recall']:.2f}); "
-             f"false correlation rate {sc['fcr']:.2f}; {sc['n_campaigns']} true campaigns, {sc['n_groups']} groups.",
+             f"Pairwise F1 {num(sc['f1'])} (precision {num(sc['precision'])}, recall {num(sc['recall'])}); "
+             f"false correlation rate {num(sc['fcr'])}; {sc['n_campaigns']} true campaigns, {sc['n_groups']} groups.",
              "Your groups:"]
     placed = set()
     for g in final.get("groups", []):
@@ -313,13 +315,23 @@ def leak_scan(items: dict, cfg: dict, cond: dict | None = None) -> dict:
             if len(w) >= 3:
                 out.add(w)
         return out
-    leaks, dev_specific = defaultdict(list), defaultdict(list)
+    leaks, words, dev_specific = defaultdict(list), defaultdict(list), defaultdict(list)
     for k, text in items.items():
         t = tok(text)
-        leaks[k] = sorted(t & test_only)
+        hits = t & test_only
+        leaks[k] = sorted(h for h in hits if structured(h))
+        words[k] = sorted(h for h in hits if not structured(h))
         dev_specific[k] = sorted(t & seen)
     return {"test_only_hits": {k: v for k, v in leaks.items() if v},
+            "test_only_word_hits": {k: v for k, v in words.items() if v},
             "dev_identifier_hits": {k: v for k, v in dev_specific.items() if v}}
+
+
+def structured(token: str) -> bool:
+    """An identifier that cannot be an ordinary word: it has a digit or a separator (IP, host-01, event id, window
+    id, DOMAIN\\user, a.b). A test user or host named like a plain word ("mark", "count") also matches lessons
+    written in English, so a plain-letter hit is reported in FROZEN.json (test_only_word_hits) but does not block."""
+    return bool(re.search(r"[0-9_.:\\\-]", token))
 
 
 # --- commands ----------------------------------------------------------------------------------------------
@@ -518,7 +530,7 @@ def stream(a, cfg, cond) -> int:
             print(f"{key}: FAILED ({e!r:.120})")
             if failures >= a.max_failures:
                 print("too many failures; stopping")
-                return 3
+                return 6  # 3 is funded_queue.sh's balance skip
             continue
         d.update(position=order[key], reviews_cost_usd=write_extra_cost(SD, home, key, mark),
                  learned=digest(learned(home)), seconds=round(time.time() - t0))
@@ -577,6 +589,9 @@ def freeze(a, cfg, cond) -> int:
     if scan["test_only_hits"]:
         write_json(TRAIN_DIR / "leak_scan.json", scan)
         raise SystemExit(f"leak: test-only identifiers in {list(scan['test_only_hits'])}; see leak_scan.json")
+    if scan["test_only_word_hits"]:
+        print(f"note: plain words that are also test-only names (reported, not blocking): "
+              f"{scan['test_only_word_hits']}")
     if (dst / "FROZEN.json").exists():  # resumed stage: same training, already frozen
         if json.loads((dst / "FROZEN.json").read_text())["learned_sha"] == digest(items):
             print(f"already frozen -> {dst}")
@@ -586,7 +601,8 @@ def freeze(a, cfg, cond) -> int:
         raise SystemExit(f"{dst} exists without FROZEN.json; remove it on purpose to re-freeze")
     # the feedback gateway's runtime files (socket, locks, keys, its stored feedback conversations) stay behind
     shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(
-        "kanban*", "sessions", "logs", ".env", "gateway*", "*.sock", "response_store.db", "runs_idempotency.db"))
+        "kanban*", "sessions", "logs", ".env", "gateway*", "*.sock", "response_store.db", "runs_idempotency.db",
+        "installs"))  # Hermes' dependency setup points into the training home; the copy builds its own (~15 s)
     set_learning(dst, on=False, native=bool(cond.get("native")))
     frozen = {"frozen_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "from": str(src),
               "learned_sha": digest(items), "leak_scan": scan, "soul_sha256": batch.soul_hashes(dst),

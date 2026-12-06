@@ -4,6 +4,7 @@ import json
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import yaml
@@ -256,6 +257,19 @@ class Learning(unittest.TestCase):
         self.assertIn("end_of_sentence", r["test_only_hits"])
         self.assertIn("possessive", r["test_only_hits"])
 
+    def test_leak_scan_plain_words_report_but_do_not_block(self):
+        # a test-only user/host named like an English word ("mark") must not block a lesson written in English;
+        # structured identifiers (digits or separators) still block
+        test_ev = read_window("test-001", "test")[0]["event_id"]
+        with mock.patch.object(learning, "identifiers",
+                               side_effect=lambda pairs, split: {"mark", "count", test_ev} if split == "test" else set()):
+            r = learning.leak_scan({"word": "source change mark boundaries; count retries",
+                                    "id": f"saw {test_ev}"}, CFG)
+        self.assertEqual(list(r["test_only_hits"]), ["id"])
+        self.assertEqual(r["test_only_word_hits"]["word"], ["count", "mark"])
+        for t, want in (("mark", False), ("10.0.0.5", True), ("host-01", True), ("evt_12", True), ("a.b", True)):
+            self.assertEqual(learning.structured(t), want, t)
+
     def test_feedback_from_a_saved_dev_answer(self):
         run = self.tmp / "run"
         work = run / "work" / "dev-001"
@@ -280,6 +294,25 @@ class Learning(unittest.TestCase):
         for leak in (ks[0] + " ", a[0]["event_id"]):  # the review names no cluster or event ids
             self.assertNotIn(leak, text)
         self.assertNotIn("kanban_complete", body)  # feedback turns run in API-server sessions, not on the board
+
+    def test_feedback_when_the_team_predicts_no_pairs(self):
+        # every group a single event: no predicted pairs, so precision is None; the card must still be written
+        run = self.tmp / "run"
+        work = run / "work" / "dev-001"
+        work.mkdir(parents=True)
+        a = read_window("dev-001")
+        cls = clusters.build_clusters(a)
+        write_json(work / "clusters.json", cls)
+        write_json(work / kr.FINAL, {"groups": [], "background": [c["id"] for c in cls]})
+        write_json(run / "predictions" / "dev-001.json", {"window_id": "dev-001", "condition": "t", "groups": []})
+        text, data = learning.feedback("dev-001", work)
+        self.assertIn("precision n/a", text)
+        self.assertIsNone(data["precision"])
+
+    def test_freeze_leaves_the_dependency_setup_behind(self):
+        # Hermes' installs/ holds absolute paths into the training home; the frozen copy must build its own
+        import inspect
+        self.assertIn('"installs"', inspect.getsource(learning.freeze))
 
 
 class FeedbackGateway(unittest.TestCase):
