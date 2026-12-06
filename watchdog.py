@@ -185,7 +185,7 @@ def main(argv=None) -> int:
         if last and t - dt.datetime.fromisoformat(last) < COOLDOWN:
             continue
         bal = p.get("total_usable_credits") if p else None
-        text = "URGENT: " + msg + "\n" + pu.money(bal)
+        text = "URGENT: " + msg + "\n" + pu.money(bal) + "\n" + pu.REPLY_HINT
         if args.dry_run:
             print(text + "\n")
             continue

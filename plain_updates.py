@@ -48,6 +48,9 @@ def name(stage: str) -> str:
     return NAMES.get(stage, f"Step {stage}")
 
 
+REPLY_HINT = "(Reply to this message to ask Claude about it, or /hdo <fix> to get a fix proposal.)"
+
+
 def send(msg: str) -> None:
     """Telegram via the ASOC bot; best effort, never raises."""
     try:
@@ -172,7 +175,7 @@ def failed(st: dict, stage: str, rc: int, portal_total: float | None) -> str:
     cost, _ = stage_cost(st, stage)
     return (f"PROBLEM: {name(stage)} stopped with an error (code {rc}). It had cost about ${cost:.2f}. "
             "The other work keeps going; this step can be restarted later and picks up where it stopped.\n"
-            + money(portal_total))
+            + money(portal_total) + "\n" + REPLY_HINT)
 
 
 def quota(portal_total: float | None) -> str:
