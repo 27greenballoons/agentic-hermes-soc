@@ -54,6 +54,11 @@ CONDITION = "learning"
 EXT_ROOT = Path("/data/ext_datasets")
 
 
+def fmt(x, digits: int) -> str:
+    """A score for a progress line; windows with nothing to link have no F1 (None)."""
+    return "n/a" if x is None else f"{x:.{digits}f}"
+
+
 def train_dir(condition: str, repeat: int) -> Path:
     return HERE / "runs" / f"{condition}-train-r{repeat}"
 
@@ -380,7 +385,8 @@ def train(a, cfg, cond) -> int:
         log.append(d)
         with (TRAIN_DIR / "training_log.jsonl").open("a") as f:
             f.write(json.dumps(d) + "\n")
-        print(f"{w}: F1 {d['f1']:.3f}, fcr {d['fcr']:.2f}, {time.time() - t0:.0f}s, learned items {len(d['learned'])}")
+        print(f"{w}: F1 {fmt(d.get('f1'), 3)}, fcr {fmt(d.get('fcr'), 2)}, {time.time() - t0:.0f}s, "
+              f"learned items {len(d['learned'])}")
     spent, _ = batch.run_cost(TRAIN_DIR)
     print(f"done. spent ${spent:.2f}")
     return 0

@@ -136,6 +136,47 @@ class Kanban(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             kr.collect_window(self.board, W, self.run, cond)
 
+    def test_no_answer_is_scored_as_a_miss(self):
+        kr.plan_window(self.board, W, self.run, CFG["conditions"]["D_samemodel"], CFG, self.name)
+        ans = kr.collect_no_answer(self.board, W, self.run)
+        self.assertTrue(ans["no_answer"])
+        self.assertEqual(ans["groups"], [])
+        pred = json.loads((self.run / "predictions" / f"{W}.json").read_text())
+        self.assertEqual((pred["groups"], pred["no_answer"]), ([], True))
+        self.assertTrue((self.run / "usage" / f"{W}.board.json").exists())
+        self.assertTrue((self.run / "board" / W / "log.json").exists())
+
+
+class Wait(unittest.TestCase):
+    """wait_window against a stub board: no Hermes needed."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.run = Path(self.tmp.name)
+        (self.run / "work" / W).mkdir(parents=True)
+        self.saved = (kr.window_tasks, kr.maybe_annotate)
+        kr.maybe_annotate = lambda *a, **k: False
+        self.board = type("B", (), {"cli": lambda self, *a, **k: None, "runs": lambda self, t: []})()
+
+    def tearDown(self):
+        kr.window_tasks, kr.maybe_annotate = self.saved
+        self.tmp.cleanup()
+
+    def cards(self, *statuses):
+        kr.window_tasks = lambda b, w: [{"id": f"t{i}", "status": s} for i, s in enumerate(statuses)]
+
+    def test_all_cards_done_without_final_is_no_answer(self):
+        self.cards("done", "done", "done")
+        self.assertEqual(kr.wait_window(self.board, W, self.run, poll=0, timeout=5), "no_answer")
+
+    def test_final_written_is_done(self):
+        self.cards("done", "done")
+        (self.run / "work" / W / kr.FINAL).write_text("{}")
+        self.assertEqual(kr.wait_window(self.board, W, self.run, poll=0, timeout=5), "done")
+
+    def test_unfinished_card_waits_for_timeout(self):
+        self.cards("done", "running")
+        self.assertEqual(kr.wait_window(self.board, W, self.run, poll=0, timeout=0.05), "timeout")
+
 
 class Cost(unittest.TestCase):
     """The kanban run records carry no cost; it comes from each worker session in the profile's state.db."""

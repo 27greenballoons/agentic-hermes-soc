@@ -102,6 +102,7 @@ class SplunkJournal(unittest.TestCase):
 class HeldOut(unittest.TestCase):
     def test_run_dirs_and_roots(self):
         import batch
+        import inspect
         self.assertEqual(batch.run_dir_for("H1_main", 2, "guide").name, "H1_main-guide-r2")
         self.assertEqual(batch.run_dir_for("H1_main", 2).name, "H1_main-r2")
         self.assertEqual(batch.resolve_root("cptc2019"), Path("/data/ext_datasets/cptc2019"))
@@ -314,6 +315,14 @@ class Learning(unittest.TestCase):
         import inspect
         self.assertIn('"installs"', inspect.getsource(learning.freeze))
 
+    def test_held_out_copy_of_a_frozen_home_skips_installs(self):
+        import batch
+        import inspect
+        self.assertIn('"installs"', inspect.getsource(batch.main))
+
+    def test_progress_line_survives_a_window_without_f1(self):
+        self.assertEqual((learning.fmt(None, 3), learning.fmt(0.5, 3)), ("n/a", "0.500"))
+
 
 class FeedbackGateway(unittest.TestCase):
     """Feedback turns run in Hermes API-server sessions, where skill_manage exists (kanban -q workers hide it)."""
@@ -436,6 +445,7 @@ class FeedbackGateway(unittest.TestCase):
 
     def test_run_feedback_quota_refusal_is_free_and_resumable(self):
         import batch
+        import inspect
         run, self.work = self.saved_window()
         self.state_db(run, "correlator", {"s-correlator": ("## Skills", None, [])})
         self.state_db(run, "lead", {"s-lead": ("## Skills", 0.07, [])})

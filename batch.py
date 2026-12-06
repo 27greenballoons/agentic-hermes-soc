@@ -92,6 +92,9 @@ def main(argv=None) -> int:
     ap.add_argument("--execute", action="store_true", help="really call models")
     ap.add_argument("--cap-usd", type=float, default=2.0)
     ap.add_argument("--max-failures", type=int, default=2)
+    ap.add_argument("--no-answer-is-miss", action="store_true",
+                    help="kanban: a window whose Lead finishes without a final answer is scored as a miss "
+                         "(empty prediction, no_answer: true) instead of counting as a failure")
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--data-root", help="external dataset name under /data/ext_datasets, or a path (test split)")
     a = ap.parse_args(argv)
@@ -128,7 +131,9 @@ def main(argv=None) -> int:
     home = out / "home"
     frozen_src = run_dir_for(a.condition, a.repeat) / "home"
     if cond.get("learning") and dataset and not home.exists() and (frozen_src / "FROZEN.json").exists():
-        shutil.copytree(frozen_src, home, symlinks=True, ignore=shutil.ignore_patterns("kanban*", "sessions", "logs"))
+        # installs/ holds absolute paths into the source home; the copy builds its own (~15 s), as in learning.freeze
+        shutil.copytree(frozen_src, home, symlinks=True,
+                        ignore=shutil.ignore_patterns("kanban*", "sessions", "logs", "installs"))
     if cond.get("learning") and not (home / "FROZEN.json").exists():
         raise SystemExit("learning runs only from a frozen home: run learning.py train, then learning.py freeze")
     if not home.exists():
@@ -151,7 +156,16 @@ def main(argv=None) -> int:
         t0 = time.time()
         try:
             if cond["mode"] == "kanban":
-                ans = kanban_runner.run_window(w, out, cond, cfg, home, out.name)
+                ans = kanban_runner.run_window(w, out, cond, cfg, home, out.name,
+                                               miss_on_no_answer=a.no_answer_is_miss)
+                if ans.get("no_answer"):
+                    print(f"{w}: NO ANSWER (the Lead finished without one; scored as a miss), "
+                          f"rounds={ans['review_rounds']}, {time.time() - t0:.0f}s")
+                    spent, complete = run_cost(out)
+                    if not complete:
+                        print("an unanswered window reported no cost; stopping (see hscore.read_usage).")
+                        return 4
+                    continue
             else:
                 c0 = kanban_runner.home_cost(home)
                 ans = run_team(w, out, cond["mode"], caller, cfg["review_rounds"])

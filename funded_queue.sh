@@ -46,6 +46,7 @@ afford() {  # $1 = the stage's high estimate in USD (autopilot.py does its own c
 }
 cap() { [ "$1" = cptc2019r ] && echo 16 || echo 8; }   # 24-window root vs 10-12-window roots
 LN=learning_native
+MISS="--no-answer-is-miss --max-failures 5"  # stages 8 and B4, see below
 learn() {  # $1 = learning condition, $2 = repeat, $3 = also test on test_all (yes|no), $4.. = external roots
   local c=$1 r=$2 main=$3; shift 3
   go python3 learning.py train --condition "$c" --repeat "$r" --execute --cap-usd "$(capx 16)"
@@ -74,8 +75,10 @@ case $STAGE in
   6a) go python3 batch.py D_tools --repeat 1 --execute --cap-usd "$(capx 15)" ;;
   6b) go python3 batch.py D_selfdirected --repeat 1 --execute --cap-usd "$(capx 15)" --timeout 2400 ;;
   7) learn $LN 2 yes "${CORE[@]}" ;;
-  8) for c in D_samemodel D_swapmodels; do go python3 batch.py $c --repeat 1 --execute --cap-usd "$(capx 15)"; done
-     go python3 batch.py H3_noreview --repeat 1 --execute --cap-usd "$(capx 4)" ;;
+  # 8 and B4: a window whose Lead finishes without an answer is scored as a miss (user, 2026-12-06): how often a
+  # variant fails to answer is a result, and retrying until it answers would hide it.
+  8) for c in D_samemodel D_swapmodels; do go python3 batch.py $c --repeat 1 --execute --cap-usd "$(capx 15)" $MISS; done
+     go python3 batch.py H3_noreview --repeat 1 --execute --cap-usd "$(capx 4)" $MISS ;;
   B1) afford 54
      for d in "${TENANTS[@]}"; do
        for r in 1 2; do go python3 batch.py H1_main --data-root "$d" --repeat $r --execute --cap-usd "$(capx 8)"; done
@@ -89,8 +92,8 @@ case $STAGE in
   B4) bash "$0" B4a "${@:2}"; bash "$0" B4b "${@:2}" ;;
   B4a|B4b) afford 40
      r=2; [ "$STAGE" = B4b ] && r=3
-     for c in D_tools D_swapmodels D_samemodel; do go python3 batch.py $c --repeat $r --execute --cap-usd "$(capx 15)"; done
-     go python3 batch.py H3_noreview --repeat $r --execute --cap-usd "$(capx 4)" ;;
+     for c in D_tools D_swapmodels D_samemodel; do go python3 batch.py $c --repeat $r --execute --cap-usd "$(capx 15)" $MISS; done
+     go python3 batch.py H3_noreview --repeat $r --execute --cap-usd "$(capx 4)" $MISS ;;
   B5) afford 38
      for c in D_forcedrev D_rounds1 D_rounds3; do go python3 batch.py $c --repeat 1 --execute --cap-usd "$(capx 15)"; done ;;
   B6) for f in B6a B6b B6c B6d B6e; do bash "$0" $f "${@:2}"; done ;;

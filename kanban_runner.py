@@ -190,18 +190,26 @@ def quota_refused(runs) -> bool:
     return len(tail) == QUOTA_ATTEMPTS and all((x or {}).get("outcome") == "rate_limited" for x in tail)
 
 
+NO_ANSWER_POLLS = 3  # polls in a row with every card finished and no final.json before the window counts as unanswered
+
+
 def wait_window(board: Board, window_id: str, run_dir: Path, poll=15, timeout=1800, roles: bool = True) -> str:
-    """Dispatch ready cards and poll until the window's final.json exists, a card blocks, time runs out, or the
-    provider's quota refuses a card twice in a row (raises QuotaExhausted)."""
+    """Dispatch ready cards and poll until the window's final.json exists, a card blocks, every card has finished
+    without a final.json ("no_answer": the Lead completed its card but never wrote the answer), time runs out, or
+    the provider's quota refuses a card twice in a row (raises QuotaExhausted)."""
     work = run_dir / "work" / window_id
     final = work / FINAL
-    t0 = time.time()
+    t0, idle = time.time(), 0
     while time.time() - t0 < timeout:
         maybe_annotate(board, window_id, work, roles)
         board.cli("dispatch", "--max", "3", check=False)
         ts = window_tasks(board, window_id)
-        if final.exists() and all(t.get("status") in TERMINAL for t in ts):
+        finished = bool(ts) and all(t.get("status") in TERMINAL for t in ts)
+        if final.exists() and finished:
             return "done"
+        idle = idle + 1 if finished and not final.exists() else 0
+        if idle >= NO_ANSWER_POLLS:
+            return "no_answer"
         if any(t.get("status") in STOPPED for t in ts):
             return "blocked"
         for t in ts:
@@ -367,13 +375,31 @@ def collect_window(board: Board, window_id: str, run_dir: Path, cond: dict,
     return answer
 
 
+def collect_no_answer(board: Board, window_id: str, run_dir: Path, src: tuple[str, Path] | None = None) -> dict:
+    """The team finished without a final answer: score the window as a miss (an empty prediction, F1 0 when the
+    window holds attacks) instead of a failure that a re-run would retry until it succeeds. The prediction and
+    answer.json carry no_answer: true so the rate can be reported."""
+    work = run_dir / "work" / window_id
+    valid = {a["event_id"] for a in source_alerts(window_id, src)}
+    snap = snapshot(board, window_id, run_dir)
+    answer = {"groups": [], "review_rounds": snap["revisions"], "claimed_rounds": None, "no_answer": True,
+              "delegations": snap["log"], "repairs": {}, "mode": "kanban"}
+    write_json(work / "answer.json", answer)
+    write_json(run_dir / "usage" / f"{window_id}.board.json", {"cost_usd": snap["cost_usd"]})
+    pred = write_prediction(run_dir / "predictions" / f"{window_id}.json", window_id, "hermes-kanban", [], valid)
+    write_json(run_dir / "predictions" / f"{window_id}.json", {**pred, "no_answer": True})
+    return answer
+
+
 def run_window(window_id: str, run_dir: Path, cond: dict, cfg: dict, home: Path, run_name: str,
-               src: tuple[str, Path] | None = None) -> dict:
+               src: tuple[str, Path] | None = None, miss_on_no_answer: bool = False) -> dict:
     """plan -> dispatch -> collect for one window. Spends credit; only called from batch.py --execute."""
     board = Board(home, run_name)
     board.init()
     plan_window(board, window_id, run_dir, cond, cfg, run_name, src)
     status = wait_window(board, window_id, run_dir, roles=cond.get("roles", True))
+    if status == "no_answer" and miss_on_no_answer:
+        return collect_no_answer(board, window_id, run_dir, src)
     if status != "done":
         snapshot(board, window_id, run_dir)
         raise RuntimeError(f"{window_id}: board ended '{status}' (see {run_dir}/board/{window_id})")
