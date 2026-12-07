@@ -46,7 +46,7 @@ afford() {  # $1 = the stage's high estimate in USD (autopilot.py does its own c
 }
 cap() { [ "$1" = cptc2019r ] && echo 16 || echo 8; }   # 24-window root vs 10-12-window roots
 LN=learning_native
-MISS="--no-answer-is-miss --max-failures 5"  # stages 8 and B4, see below
+MISS="--no-answer-is-miss --max-failures 5"  # stages 8, B4, B7, B12, see below
 learn() {  # $1 = learning condition, $2 = repeat, $3 = also test on test_all (yes|no), $4.. = external roots
   local c=$1 r=$2 main=$3; shift 3
   go python3 learning.py train --condition "$c" --repeat "$r" --execute --cap-usd "$(capx 16)"
@@ -103,8 +103,8 @@ case $STAGE in
   B6d) afford 38; learn learning_lodo_guide 1 no guide "${TENANTS[@]}" ;;
   B6e) afford 33; learn learning_lodo_cptc2019 1 no cptc2019 cptc2019r ;;
   B7) afford 22
-     go python3 batch.py D_cheap --repeat 1 --execute --cap-usd "$(capx 5)"
-     for d in "${ALL[@]}"; do go python3 batch.py D_cheap --data-root "$d" --repeat 1 --execute --cap-usd "$(capx 4)"; done ;;
+     go python3 batch.py D_cheap --repeat 1 --execute --cap-usd "$(capx 5)" $MISS
+     for d in "${ALL[@]}"; do go python3 batch.py D_cheap --data-root "$d" --repeat 1 --execute --cap-usd "$(capx 4)" $MISS; done ;;
   B8) afford 99
      learn learning_2pass 1 yes "${ALL[@]}" ;;
   B9) bash "$0" B9a "${@:2}"; bash "$0" B9b "${@:2}" ;;
@@ -116,9 +116,9 @@ case $STAGE in
   B11) afford 63
      learn $LN 3 yes "${CORE[@]}" ;;
   B12) afford 26
-     go python3 batch.py D_noroles --repeat 1 --execute --cap-usd "$(capx 15)"
-     go python3 batch.py fallback_fixed --repeat 1 --execute --cap-usd "$(capx 15)"
-     go python3 batch.py no_lead --repeat 1 --execute --cap-usd "$(capx 3)" ;;
+     go python3 batch.py D_noroles --repeat 1 --execute --cap-usd "$(capx 15)" $MISS
+     go python3 batch.py fallback_fixed --repeat 1 --execute --cap-usd "$(capx 15)" $MISS
+     go python3 batch.py no_lead --repeat 1 --execute --cap-usd "$(capx 3)" $MISS ;;
   analyze)
      RUN=1
      go python3 score_all.py
