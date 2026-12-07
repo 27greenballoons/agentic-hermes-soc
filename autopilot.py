@@ -55,7 +55,9 @@ MIN_PURCHASE = 50.0          # purchased credit above this means the user bought
 BAND_G = 0.85                # $/window above which the v4 core (1-5, 532 windows) no longer fits: hold
 # Global priority (funding_plan.py order, v4 of 2026-11-12: Hermes-specific arms first). Stages are split into
 # the plan's units where it helps first fit.
-PRIORITY = ["1", "2", "3", "4", "5", "6a", "6b", "7", "8", "B2", "B6a", "B6b", "B6c", "B6d", "B6e", "B10", "B11",
+# 2026-12-07 (user): 8 and leave-one-dataset-out 2 and 4 (B6b, B6d) moved ahead of 7. Pass 2 of the learning team
+# added nothing on the main test, so whether learning carries over to unseen datasets is the open question now.
+PRIORITY = ["1", "2", "3", "4", "5", "6a", "6b", "8", "B6b", "B6d", "7", "B2", "B6a", "B6c", "B6e", "B10", "B11",
             "B1", "B3", "B12", "B4a", "B4b", "B5", "B7", "B8", "B9a", "B9b"]
 LEARNING = {"1", "3", "7", "B2", "B6a", "B6b", "B6c", "B6d", "B6e", "B11", "B8"}
 STREAM = {"5"}               # one home, strictly sequential, long: its own lane
@@ -175,9 +177,26 @@ def n_stage0_done(run_dir: Path = HERE / "runs" / "pilot_dev-r3") -> int:
     return len(list((run_dir / "predictions").glob("*.json")))
 
 
+DONE_LINE = re.compile(r"^\S+: (\d+ groups, rounds=|F1 |NO ANSWER)", re.M)
+
+
+def windows_done(stage: str) -> int:
+    """Windows the stage has finished so far, over all its attempts: batch.py and learning.py print one line per
+    finished window and never reprint a window a re-run skips. Lines lost to a crash only make this low (safe)."""
+    try:
+        return len(DONE_LINE.findall((AP / f"stage_{stage}.log").read_text(errors="replace")))
+    except OSError:
+        return 0
+
+
+def stage_left(stage: str) -> float:
+    """Windows the stage still has to run (2026-12-07: a retried stage used to reserve money for all of them)."""
+    return max(0.0, stage_windows(stage) - windows_done(stage))
+
+
 def stage_high(stage: str, rate: float) -> float:
-    """High estimate of one stage: its windows x rate x 1.25, the same margin the per-command caps use."""
-    return stage_windows(stage) * rate * 1.25
+    """High estimate of what one stage still costs: windows left x rate x 1.25, the margin the per-command caps use."""
+    return stage_left(stage) * rate * 1.25
 
 
 _PORTAL = {"at": 0.0, "value": None}
@@ -234,7 +253,7 @@ def live_ok(stage: str) -> bool:
 
 
 def next_stage(st: dict, lane: str, t: dt.datetime, balance: float, rate: float, high=stage_high,
-               checked=None) -> tuple[str | None, str]:
+               checked=None, real_balance: float | None = None) -> tuple[str | None, str]:
     """The stage this lane should start now, or None with the reason.
 
     Money rule: a stage may start if the balance covers its high estimate plus the high estimates of every
@@ -247,7 +266,7 @@ def next_stage(st: dict, lane: str, t: dt.datetime, balance: float, rate: float,
     finished = set(st["done"]) | set(st["skipped"]) | set(st["failed"])
     running = set(st["running"])
     pr = priority(st)
-    reserve_running = sum(v["reserve"] for v in st["running"].values())
+    reserve_running = sum(high(s, rate) for s in st["running"])  # what running stages still need, not their start
     floor = FLOOR if t < FLOOR_FROM else 0.0
     unchecked: list[str] = []
     for s in order(st)[lane]:
@@ -277,6 +296,33 @@ def next_stage(st: dict, lane: str, t: dt.datetime, balance: float, rate: float,
         st["notes"].append(f"{t:%m-%d %H:%M} skipped {s}: needs ${need:.0f}, free ${free:.0f}")
     if unchecked:
         return None, f"{', '.join(unchecked)} waits for its live check (runs/autopilot/OK_<stage>)"
+    return circle_back(st, lane, rate, high, real_balance)
+
+
+def circle_back(st: dict, lane: str, rate: float, high=stage_high, real_balance: float | None = None
+                ) -> tuple[str | None, str]:
+    """Called when a lane has nothing left but stages skipped for money (2026-12-07, user). Those get a second look
+    against the real money left (real_balance: Hermes' estimates x the measured k, no extra margin), first fit in
+    priority order, after reserving what running stages and every unstarted, unskipped stage still need. While
+    anything else still runs or waits to start, the lane waits instead of finishing, as money may free up."""
+    skipped = [s for s in order(st)[lane] if s in st["skipped"]]
+    if not skipped:
+        return None, "lane finished"
+    finished = set(st["done"]) | set(st["skipped"]) | set(st["failed"])
+    waiting = [s for s in priority(st) if s not in finished and s not in st["running"]]
+    free = -math.inf if real_balance is None else (
+        real_balance - REAL_SAFETY - sum(high(s, rate) for s in st["running"]) - sum(high(s, rate) for s in waiting))
+    pr = priority(st)
+    for s in skipped:
+        need = high(s, rate)
+        # a skipped main stage ahead of s in another lane keeps its money: an extra never takes it from step 7
+        main_ahead = [p for p in pr[:pr.index(s)] if p in st["skipped"] and p in MAIN and p not in order(st)[lane]]
+        if need <= free - sum(high(p, rate) for p in main_ahead):
+            st["skipped"].remove(s)
+            st.setdefault("circled_back", []).append(s)
+            return s, f"circle back to {s}: needs ${need:.0f}, real money free ${free:.0f}"
+    if st["running"] or waiting:
+        return None, f"waiting to circle back to {', '.join(skipped)} (real money free ${free:.0f})"
     return None, "lane finished"
 
 
@@ -300,7 +346,8 @@ def run_stage(stage: str, floor_released: bool, rate: float = 0.35) -> subproces
     out.write(f"\n=== {now():%Y-%m-%dT%H:%M:%SZ} start stage {stage}\n")
     out.flush()
     args = ["bash", str(HERE / "funded_queue.sh"), stage, "--execute"] + (["--floor-released"] if floor_released else [])
-    env = {**__import__("os").environ, "CAP_SCALE": f"{cap_scale(rate):.3f}", "SKIP_AFFORD": "1"}
+    env = {**__import__("os").environ, "CAP_SCALE": f"{cap_scale(rate):.3f}", "SKIP_AFFORD": "1",
+           "PYTHONUNBUFFERED": "1"}  # one log line per finished window as it happens (windows_done, watchdog)
     return subprocess.Popen(args, cwd=HERE, stdout=out, stderr=subprocess.STDOUT, env=env)
 
 
@@ -456,7 +503,9 @@ def step(st: dict, procs: dict) -> bool:
         p = portal(max_age=0 if not procs else 300)
         if not p:
             return True
-        s, why = next_stage(st, lane, t, plan_balance(st, float(p["total_usable_credits"])), rate)
+        total = float(p["total_usable_credits"])
+        s, why = next_stage(st, lane, t, plan_balance(st, total), rate,
+                            real_balance=plan_balance(st, total, real=True))
         if why == "lane finished":
             st["lane_done"].append(lane)
             log(f"lane {lane} finished")
@@ -465,9 +514,11 @@ def step(st: dict, procs: dict) -> bool:
             procs[s] = run_stage(s, t >= FLOOR_FROM, rate)
             st["running"][s] = {"since": t.isoformat(), "lane": lane, "reserve": stage_high(s, rate)}
             log(f"lane {lane}: {why}")
-            plain.send(plain.started(s, stage_windows(s), rate, stage_high(s, rate), _portal_total()))
+            plain.send(plain.started(s, round(stage_left(s)), rate, stage_high(s, rate), _portal_total()))
         elif why.startswith("core stage"):
             once_notify(st, f"mainhold:{lane}:{why[:20]}", why)
+        elif why.startswith("waiting to circle back"):
+            once_notify(st, f"circle:{lane}:{why[:40]}", f"lane {lane}: {why}")
         elif "live check" in why:
             once_notify(st, f"check:{why[:12]}", f"lane {lane}: stage {why}. The other lanes go on.")
     finished = set(st["done"]) | set(st["skipped"]) | set(st["failed"])
@@ -482,7 +533,10 @@ def step(st: dict, procs: dict) -> bool:
 BUDGET_MARGIN = 1.10  # spend since the purchase mark is counted at max(k, 1) x this, so Hermes' estimates can be 10% low
 
 
-def plan_balance(st: dict, portal_total: float) -> float:
+REAL_SAFETY = 10.0  # dollars the circle-back pass leaves unspent under the budget
+
+
+def plan_balance(st: dict, portal_total: float, real: bool = False) -> float:
     """Money the plan may still use. With a total budget in spend_purchase.json ("budget", set 2026-12-05 because
     the account auto-refills up to it), it is the budget minus the spend since the purchase mark (Hermes estimates
     x max(k, 1) x BUDGET_MARGIN), whatever the portal shows at the moment; without one, the live portal balance."""
@@ -494,6 +548,8 @@ def plan_balance(st: dict, portal_total: float) -> float:
     if not m.get("budget"):
         return portal_total
     est = sum(v for v in spend.ledger().values() if v == v)
+    if real:  # the circle-back pass: what the portal actually charged (estimates x measured k), no margin
+        return float(m["budget"]) - max(0.0, est - m["estimated"]) * (st.get("k") or 1.0)
     spent = max(0.0, est - m["estimated"]) * max(st.get("k") or 1.0, 1.0) * BUDGET_MARGIN
     return float(m["budget"]) - spent
 

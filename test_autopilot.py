@@ -22,6 +22,78 @@ def nxt(st, lane, t, bal, rate=1.0, high=flat, checked=OK):
     return ap.next_stage(st, lane, t, bal, rate, high, checked)
 
 
+class CircleBack(unittest.TestCase):
+    def setUp(self):
+        self.st = fresh()
+        self.st["done"] = [s for s in ap.PRIORITY if s not in ("7", "B2", "B6d")]
+
+    def test_skipped_stage_waits_while_others_run_then_starts_on_real_money(self):
+        st = self.st
+        st["skipped"] = ["7", "B2"]
+        st["running"] = {"B6d": {"lane": "L"}}
+        cost = lambda s, r: {"7": 40.0, "B2": 150.0, "B6d": 30.0}[s]
+        # plan money says no (20 < 40); real money: 85 - 10 safety - 30 running = 45 >= 40, so 7 comes back now
+        s, why = nxt(st, "L", ap.LAST_START - dt.timedelta(hours=1), 20, high=cost)
+        self.assertIsNone(s)  # without real money the lane only waits
+        self.assertIn("waiting to circle back", why)
+        s, why = ap.next_stage(st, "L", ap.LAST_START - dt.timedelta(hours=1), 20, 1.0, cost, OK, real_balance=85)
+        self.assertEqual(s, "7")
+        self.assertEqual((st["skipped"], st["circled_back"]), (["B2"], ["7"]))
+
+    def test_lane_finishes_when_nothing_fits_and_nothing_runs(self):
+        st = self.st
+        st["done"] += ["B6d"]
+        st["skipped"] = ["7", "B2"]
+        cost = lambda s, r: {"7": 40.0, "B2": 150.0}[s]
+        s, why = ap.next_stage(st, "L", T0, 0, 1.0, cost, OK, real_balance=45)  # 45 - 10 = 35 < 40
+        self.assertEqual((s, why), (None, "lane finished"))
+
+    def test_unstarted_stages_elsewhere_keep_their_money(self):
+        st = self.st
+        st["done"].remove("B9b")  # lane H still has B9b to start (50)
+        st["done"] += ["B6d", "B2"]
+        st["skipped"] = ["7"]
+        cost = lambda s, r: {"7": 40.0, "B9b": 50.0}[s]
+        s, why = ap.next_stage(st, "L", T0, 0, 1.0, cost, OK, real_balance=95)  # 95 - 10 - 50 = 35 < 40
+        self.assertIsNone(s)
+        self.assertIn("waiting to circle back", why)
+
+
+    def test_extra_in_other_lane_leaves_money_for_a_skipped_main_stage(self):
+        st = self.st
+        st["done"] += ["B6d", "B2"]
+        st["done"].remove("B3")
+        st["skipped"] = ["7", "B3"]
+        st["running"] = {"B6d": {"lane": "L"}}
+        st["done"].remove("B6d")
+        cost = lambda s, r: {"7": 40.0, "B3": 30.0, "B6d": 10.0}[s]
+        # lane H: 80 - 10 safety - 10 running = 60; 7 (main, lane L) keeps 40 -> 20 < 30: B3 waits
+        s, why = ap.next_stage(st, "H", T0, 0, 1.0, cost, OK, real_balance=80)
+        self.assertIsNone(s)
+        s, why = ap.next_stage(st, "H", T0, 0, 1.0, cost, OK, real_balance=120)  # 100 - 40 = 60 >= 30
+        self.assertEqual(s, "B3")
+
+
+class StageLeft(unittest.TestCase):
+    def test_counts_finished_windows_over_all_attempts(self):
+        import tempfile
+        from pathlib import Path
+        saved = ap.AP
+        with tempfile.TemporaryDirectory() as d:
+            ap.AP = Path(d)
+            (ap.AP / "stage_7.log").write_text(
+                "=== start stage 7\ntrain-001: F1 0.700, fcr 0.10, 300s, learned items 2\n"
+                "train-002: F1 n/a, fcr n/a, 200s, learned items 2\ntest-001: 3 groups, rounds=1, 200s, repairs=0\n"
+                "test-002: FAILED (see failures.log)\n=== start stage 7\n"
+                "test-002: NO ANSWER (the Lead finished without one; scored as a miss), rounds=1, 300s\n")
+            try:
+                self.assertEqual(ap.windows_done("7"), 4)
+                self.assertEqual(ap.stage_left("7"), ap.stage_windows("7") - 4)
+                self.assertEqual(ap.windows_done("B2"), 0)  # no log yet
+            finally:
+                ap.AP = saved
+
+
 class NextStage(unittest.TestCase):
     def test_lanes_start_with_main_and_respect_deps(self):
         st = fresh()
@@ -73,9 +145,11 @@ class NextStage(unittest.TestCase):
 
     def test_running_stages_are_reserved(self):
         st = fresh()
-        st["running"] = {"2": {"lane": "H", "reserve": 50.0}}
-        s, why = nxt(st, "L", T0, 95)  # 95 - 50 - 40 = 5 < 10
+        st["running"] = {"2": {"lane": "H", "reserve": 0.0}}  # the reserve is what the stage still needs now
+        left = lambda s, r: 50.0 if s == "2" else 10.0
+        s, why = nxt(st, "L", T0, 95, high=left)  # 95 - 50 - 40 = 5 < 10
         self.assertIsNone(s)
+        self.assertEqual(nxt(st, "L", T0, 95, high=lambda s, r: 10.0)[0], "1")  # 2 nearly done: 95 - 10 - 40 = 45
 
     def test_floor_and_last_start(self):
         st = fresh()
@@ -95,8 +169,10 @@ class NextStage(unittest.TestCase):
 
     def test_v4_order_and_lanes(self):
         pr = ap.PRIORITY
-        self.assertEqual(pr[:9], ["1", "2", "3", "4", "5", "6a", "6b", "7", "8"])  # Hermes arms before ablations
-        self.assertLess(pr.index("7"), pr.index("8"))            # a second learning pass before model placement
+        self.assertEqual(pr[:7], ["1", "2", "3", "4", "5", "6a", "6b"])  # Hermes arms before ablations
+        # 2026-12-07: model placement and leave-one-dataset-out 2 and 4 before the second learning pass
+        self.assertEqual(pr[7:11], ["8", "B6b", "B6d", "7"])
+        self.assertEqual(ap.LANES["L"][:5], ["1", "3", "B6b", "B6d", "7"])
         self.assertEqual(sorted(sum(ap.LANES.values(), [])), sorted(pr))  # every stage in exactly one lane
         self.assertEqual(ap.LANES["S"], ["5"])
         self.assertEqual(set(pr), set(ap.ITEM))
