@@ -448,6 +448,12 @@ class AdoptAndRetry(unittest.TestCase):
         self.assertEqual((st["failed"], st["skipped"]), (["2"], []))
         self.assertEqual(list(self.tmp.glob("RETRY_*")), [])
 
+    def test_retry_reopens_a_finished_lane(self):
+        st = {"failed": ["B2"], "skipped": [], "lane_done": ["L", "S"]}
+        (self.tmp / "RETRY_B2").touch()
+        ap.retry_requests(st)
+        self.assertEqual((st["failed"], st["lane_done"]), ([], ["S"]))
+
 
 if __name__ == "__main__":
     unittest.main()

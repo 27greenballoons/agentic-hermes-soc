@@ -397,6 +397,9 @@ def retry_requests(st: dict) -> None:
         for k in ("failed", "skipped"):
             if s in st[k]:
                 st[k].remove(s)
+        for lane, stages in LANES.items():  # a lane marked finished must look again (2026-12-07: B2 sat unstarted)
+            if s in stages and lane in st.get("lane_done", []):
+                st["lane_done"].remove(lane)
         f.unlink()
         log(f"stage {s}: retry requested; back in the queue")
 

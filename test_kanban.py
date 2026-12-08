@@ -173,6 +173,17 @@ class Wait(unittest.TestCase):
         (self.run / "work" / W / kr.FINAL).write_text("{}")
         self.assertEqual(kr.wait_window(self.board, W, self.run, poll=0, timeout=5), "done")
 
+    def test_retry_unblocks_the_failed_attempts_cards(self):
+        self.cards("done", "blocked", "todo", "blocked")  # analyst done, correlator + a Lead review card blocked
+        calls = []
+        self.board.cli = lambda *a, **k: calls.append(a)
+        self.assertEqual(kr.unblock_stuck(self.board, W), ["t1", "t3"])
+        self.assertEqual(calls[0][:3], ("unblock", "t1", "t3"))
+        self.cards("done", "done")
+        calls.clear()
+        self.assertEqual(kr.unblock_stuck(self.board, W), [])
+        self.assertEqual(calls, [])
+
     def test_unfinished_card_waits_for_timeout(self):
         self.cards("done", "running")
         self.assertEqual(kr.wait_window(self.board, W, self.run, poll=0, timeout=0.05), "timeout")
@@ -211,6 +222,14 @@ class Cost(unittest.TestCase):
         wall = {"id": 2, "profile": "lead", "outcome": "rate_limited", "metadata": None}
         self.assertAlmostEqual(kr.runs_cost(self.home, [wall, self.run_("s1"), wall]), 0.15)
         self.assertIsNone(kr.runs_cost(self.home, [wall]))  # nothing billed at all is still unknown
+
+    def test_login_lost_attempt_costs_nothing(self):
+        lost = {"id": 3, "profile": "lead", "outcome": "crashed", "metadata": None, "started_at": 1, "ended_at": 2,
+                "error": "pid 9 exited on a terminal provider error (exit 78): the provider rejected this profile's "
+                         "credential or model"}
+        self.assertAlmostEqual(kr.runs_cost(self.home, [lost, self.run_("s1")]), 0.15)
+        other = {**lost, "error": "worker died"}
+        self.assertIsNone(kr.runs_cost(self.home, [other, self.run_("s1")]))
 
     def test_attempt_without_session_id_is_costed_by_time(self):
         import sqlite3

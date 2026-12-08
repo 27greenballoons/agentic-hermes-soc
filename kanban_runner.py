@@ -162,6 +162,16 @@ def window_tasks(board: Board, window_id: str) -> list[dict]:
     return [t for t in board.tasks() if str(t.get("title", "")).startswith(f"{window_id}:")]
 
 
+def unblock_stuck(board: Board, window_id: str) -> list[str]:
+    """A retried window reuses its cards (idempotency keys), including ones a failed attempt left blocked, e.g. after
+    a login loss (2026-12-07: exit 78 'provider rejected this profile's credential'). Unblock them, as Hermes' own
+    error says, so the window resumes where it stopped; the Lead's review cards are included."""
+    stuck = [t["id"] for t in window_tasks(board, window_id) if t.get("status") == "blocked"]
+    if stuck:
+        board.cli("unblock", *stuck, "--reason", "retry after a provider/login error", check=False)
+    return stuck
+
+
 def maybe_annotate(board: Board, window_id: str, work: Path, roles: bool = True) -> bool:
     """Once the Analyst card is finished, join its labels onto the cluster table (code, not a model). Runs before
     every dispatch, so the Correlator card cannot start before annotated_table.txt exists."""
@@ -292,6 +302,9 @@ def runs_cost(home: Path, runs) -> float | None:
             continue  # a 402 quota-wall attempt made no billed call and has no session: it cost nothing
         if not sid:  # e.g. a worker that exited without a terminal kanban call: find its session by time
             c = sessions_cost_between(home, r.get("profile", ""), r.get("started_at"), r.get("ended_at"))
+            err = str((r or {}).get("error") or "")
+            if c is None and ("rejected this profile's credential" in err or "waiting for auth store lock" in err):
+                c = 0.0  # login lost (exit 78) or auth-lock timeout at start: no session, nothing billed (2026-12-07)
         else:
             c = session_cost(home, r.get("profile", ""), sid)
         if c is None:
@@ -397,6 +410,7 @@ def run_window(window_id: str, run_dir: Path, cond: dict, cfg: dict, home: Path,
     board = Board(home, run_name)
     board.init()
     plan_window(board, window_id, run_dir, cond, cfg, run_name, src)
+    unblock_stuck(board, window_id)
     status = wait_window(board, window_id, run_dir, roles=cond.get("roles", True))
     if status == "no_answer" and miss_on_no_answer:
         return collect_no_answer(board, window_id, run_dir, src)
